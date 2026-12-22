@@ -3,6 +3,7 @@
 
     scripts/smoke_test.py --profile my-profile           read-only checks, safe on a live shop
     scripts/smoke_test.py --profile my-profile --full    also places and fulfils test orders
+    scripts/smoke_test.py --outputs infra/outputs.json   read-only checks without calling AWS
 
 --full signs in as a temporary admin, creates a test product and delivery area, and walks two
 orders through the whole workflow. Everything it creates is deleted again at the end, including
@@ -268,12 +269,20 @@ def main():
     parser.add_argument("--stack", default="GroceryStore")
     parser.add_argument("--profile", help="AWS CLI profile")
     parser.add_argument("--region", help="AWS Region (defaults to the profile's)")
+    parser.add_argument("--outputs", metavar="FILE", help="read the stack's outputs from the file written by "
+                        "'cdk deploy --outputs-file' instead of asking AWS (read-only checks only)")
     parser.add_argument("--full", action="store_true", help="also place and fulfil test orders (cleans up after itself)")
     args = parser.parse_args()
+    if args.outputs and args.full:
+        parser.error("--full needs AWS access; use --profile instead of --outputs")
 
     aws = Aws(args.profile, args.region)
-    stack = aws.run("cloudformation", "describe-stacks", "--stack-name", args.stack)["Stacks"][0]
-    outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+    if args.outputs:
+        with open(args.outputs) as f:
+            outputs = json.load(f)[args.stack]
+    else:
+        stack = aws.run("cloudformation", "describe-stacks", "--stack-name", args.stack)["Stacks"][0]
+        outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
     site = Site(outputs["SiteUrl"])
     print(f"Checking {outputs['SiteUrl']}\n")
 

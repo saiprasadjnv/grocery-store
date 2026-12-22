@@ -41,6 +41,19 @@ flowchart LR
 Everything is defined with CDK in `infra/`, in one stack made of four small constructs
 (`Database`, `AdminAuth`, `Backend`, `Cdn`).
 
+### Delivery pipeline
+
+One GitHub Actions workflow builds and tests every push and pull request. A push to `main` that
+passes is deployed with `cdk deploy`, using the package that was just tested, and the live shop is
+then checked with the read-only smoke test.
+
+GitHub holds no AWS keys. Each run proves which repository and branch it belongs to with a signed,
+short-lived token (OIDC), and AWS exchanges it for one-hour credentials for a role that only that
+repository's `main` branch may use. The role can do one thing: use the two roles `cdk bootstrap`
+created for deploying. It lives in its own small stack (`GroceryStoreDeployAccess`), created once
+from a developer's machine, so a deployment from GitHub never changes the rule about who may
+deploy. Deployments run one at a time.
+
 ### Why not S3 + CloudFront for the website?
 
 That is the usual pattern, and CloudFront would be the only way to serve a private S3 bucket over

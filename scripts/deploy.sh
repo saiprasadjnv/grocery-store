@@ -14,7 +14,7 @@ scripts/build.sh
 echo "==> Deploying"
 cd infra
 [ -d node_modules ] || npm ci --no-audit --no-fund
-npx cdk deploy --require-approval never --outputs-file outputs.json "$@"
+npx cdk deploy GroceryStore --require-approval never --outputs-file outputs.json "$@"
 
 echo
 echo "Shop address:"

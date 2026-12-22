@@ -1,9 +1,12 @@
-name: CI
+name: CI/CD
 
+# Every push and pull request is built and tested. A push to main that passes is then deployed
+# to AWS, once scripts/setup-cd.sh has been run for the repository (see README).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # the "Run workflow" button, to redeploy main by hand
 
 permissions:
   contents: read
@@ -13,9 +16,9 @@ jobs:
     name: Build, test and synthesize
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -23,7 +26,7 @@ jobs:
             frontend/package-lock.json
             infra/package-lock.json
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -44,3 +47,58 @@ jobs:
           npx tsc --noEmit
           npx cdk synth --quiet
           npx cdk synth --quiet -c cdn=true
+          npx cdk synth --quiet -c githubSubject=repo:example/example:ref:refs/heads/main
+
+      # The deploy job ships exactly the package that was tested here.
+      - name: Keep the tested package for the deploy job
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: grocery-api
+          path: backend/target/grocery-api.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy to AWS
+    needs: build
+    # Only main, never a pull request, and only after scripts/setup-cd.sh has saved the role.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    # One deployment at a time; a newer push waits for the running one instead of interrupting it.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # lets this job prove to AWS which repository and branch it is running for
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: grocery-api
+          path: backend/target
+
+      # No AWS keys are stored in GitHub: AWS hands out one-hour credentials to this run only.
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: github-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Deploy
+        working-directory: infra
+        run: |
+          npm ci --no-audit --no-fund
+          npx cdk deploy GroceryStore --require-approval never --outputs-file outputs.json
+
+      - name: Check the live shop
+        run: python3 scripts/smoke_test.py --outputs infra/outputs.json

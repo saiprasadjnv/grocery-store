@@ -48,10 +48,12 @@ frontend/   Vue storefront and admin screens (Vite)
   src/stores/         cart, catalog
   tests/              component tests
 infra/      AWS CDK app
-  lib/grocery-stack.ts        the stack
+  lib/grocery-stack.ts        the shop's stack
+  lib/deploy-access-stack.ts  optional: the role GitHub Actions deploys with
   lib/constructs/             database, admin sign-in, backend, optional CDN
   lib/seed-data.ts            sample products and PIN codes
-scripts/    build, deploy, invite an admin, end-to-end test
+scripts/    build, deploy, turn on continuous deployment, invite an admin, end-to-end test
+.github/    the CI/CD workflow
 docs/       design notes
 ```
 
@@ -93,11 +95,47 @@ scripts/smoke_test.py --profile <name> --full   # also runs test orders through 
 `--full` creates a temporary admin, product, delivery area and two orders, and deletes all of them
 when it finishes.
 
+### Deploy automatically from GitHub (optional)
+
+```bash
+scripts/setup-cd.sh --profile <name>
+```
+
+Run this once, from a clone of your GitHub repository, with the GitHub CLI (`gh`) signed in. From
+then on, every push to `main` that passes its tests is deployed by GitHub Actions and the live
+shop is checked afterwards. The **Run workflow** button on the repository's Actions tab redeploys
+`main` by hand. Pull requests and other branches are built and tested but never deployed.
+
+How it works, and what it means for security:
+
+- **No AWS keys are stored in GitHub.** For each run, GitHub signs a short-lived token saying which
+  repository and branch the run belongs to; AWS checks it and hands back credentials that last an
+  hour. The script creates the IAM role involved (`GroceryStoreGitHubDeploy`) and saves its ARN and
+  the Region as repository variables, which is what switches the deploy job on.
+- **Only this repository's `main` branch can use the role.** A fork, another branch or a pull
+  request is refused by AWS.
+- **Whoever can push to `main` can change what runs in your AWS account**, because deploying means
+  running CloudFormation with the broad permissions `cdk bootstrap` set up. Keep write access to
+  the repository to people you would give the AWS account to.
+
+To turn it off, delete the variable and the role:
+
+```bash
+gh variable delete AWS_DEPLOY_ROLE_ARN
+```
+
+```bash
+aws cloudformation delete-stack --stack-name GroceryStoreDeployAccess --profile <name>
+```
+
 ### Add the CloudFront CDN (optional)
 
 ```bash
 scripts/deploy.sh --profile <name> -c cdn=true
 ```
+
+If GitHub deploys for you, set `"cdn": true` in `infra/cdk.json` and push instead; otherwise the
+next automatic deployment would remove the CDN again.
 
 A new AWS account can't create CloudFront resources until AWS Support has verified it. If the
 deployment fails with *"Your account must be verified before you can add new CloudFront resources"*,
@@ -115,7 +153,8 @@ cd frontend && npm ci && npm test      # frontend component tests
 cd frontend && SITE_URL=<shop address> npm run dev
 ```
 
-CI (GitHub Actions) builds and tests both and synthesizes the CDK app on every push and pull request.
+GitHub Actions builds and tests both and synthesizes the CDK app on every push and pull request
+(see [.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
 ## What the shop does
 
@@ -159,4 +198,5 @@ cd infra && npx cdk destroy --profile <name>
 ```
 
 This removes everything except the DynamoDB table, which is kept on purpose. To delete the table
-too, turn off its deletion protection in the DynamoDB console and delete it there.
+too, turn off its deletion protection in the DynamoDB console and delete it there. If you turned on
+deployment from GitHub, also remove its role as described above.
