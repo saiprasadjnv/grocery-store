@@ -5,14 +5,16 @@
     scripts/smoke_test.py --profile my-profile --full    also places and fulfils test orders
     scripts/smoke_test.py --outputs infra/outputs.json   read-only checks without calling AWS
 
---full signs in as a temporary admin and two temporary customers, creates a test product and
-delivery area, and walks a guest order and an account order through the whole workflow.
+--full signs in as a temporary admin and two temporary customers, creates a test product (with
+pictures) and delivery area, and walks a guest order and an account order through the whole workflow.
 Everything it creates is deleted again at the end, including the temporary sign-ins (which are
 created without sending any email). While it runs (about 30 seconds) the test product is visible
 in the shop.
 """
 import argparse
+import base64
 import json
+import os
 import os
 import re
 import secrets
@@ -27,6 +29,11 @@ import uuid
 TEST_PIN = "999999"  # not a real PIN code
 TEST_PHONE = "9000000001"
 ORDER_ID = re.compile(r"GR-[0-9A-Z]{6,7}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}")
+# Two real one-pixel pictures, as the base64 text the upload API takes.
+TINY_JPEG = ("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////"
+             "////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=")
+TINY_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+BROWSER_ACCEPT = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"  # what a browser sends for <img>
 failures = 0
 
 
@@ -101,6 +108,16 @@ def cognito(region, action, payload):
         return e.code, json.loads(e.read() or b"{}")
 
 
+def fetch(url, accept=BROWSER_ACCEPT):
+    """Loads an address as a browser would load a picture. Returns (status, bytes, headers)."""
+    request = urllib.request.Request(url, headers={"Accept": accept} if accept else {})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read(), response.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+
 def temporary_sign_in(aws, pool, client, label):
     """Creates a throwaway user without sending any email and signs in. Returns (email, token)."""
     email = f"smoke-test-{label}-{secrets.token_hex(4)}@example.com"
@@ -161,6 +178,15 @@ def read_only_checks(site, outputs):
     check("prices are whole paise", all(isinstance(p["price"], int) and p["price"] > 0 for p in products))
     check("hidden products are not listed", all(p["active"] for p in products))
     check("API answers are never cached", headers.get("Cache-Control") == "no-store", headers.get("Cache-Control"))
+    picture_base = body.get("pictureBase") if status == 200 else None
+    check("the catalog says where pictures are served from", picture_base == outputs["PictureBaseUrl"], picture_base)
+    if picture_base:
+        check("a picture that doesn't exist is 404", fetch(f"{picture_base}/no-such-picture.jpg")[0] == 404)
+        check("the pictures can't be listed", fetch(f"{picture_base}/")[0] in (403, 404))
+        for p in products:
+            for name in p.get("pictures") or []:
+                status, _, headers = fetch(f"{picture_base}/{name}")
+                check(f"picture of {p['title']} loads", status == 200 and (headers.get("Content-Type") or "").startswith("image/"), (name, status))
     check("bad PIN code is rejected", site.call("GET", "/api/serviceability/abc")[0] == 400)
     check("unknown address is 404", site.call("GET", "/api/nope")[0] == 404)
     check("wrong method is 405", site.call("DELETE", "/api/products")[0] == 405)
@@ -175,6 +201,8 @@ def read_only_checks(site, outputs):
     check("made-up token is 401", site.call("GET", "/api/admin/orders", token="not.a.token")[0] == 401)
     check("admin writes need a token", site.call("PUT", f"/api/admin/pins/{TEST_PIN}", {"deliveryFee": 0, "eta": "x"})[0] == 401)
     check("stock changes need a token", site.call("POST", "/api/admin/products/p-milk/stock", {"change": 5})[0] == 401)
+    check("picture uploads need a token", site.call("POST", "/api/admin/products/p-milk/pictures", {"data": TINY_JPEG})[0] == 401)
+    check("picture changes need a token", site.call("PUT", "/api/admin/products/p-milk/pictures", {"pictures": []})[0] == 401)
     check("my orders needs a sign-in", site.call("GET", "/api/account/orders")[0] == 401)
     check("my orders refuses a made-up token", site.call("GET", "/api/account/orders", token="not.a.token")[0] == 401)
 
@@ -182,7 +210,7 @@ def read_only_checks(site, outputs):
 def full_checks(site, aws, outputs):
     pool, client, table = outputs["UserPoolId"], outputs["UserPoolClientId"], outputs["TableName"]
     customer_pool, customer_client = outputs["CustomerUserPoolId"], outputs["CustomerUserPoolClientId"]
-    created = {"orders": [], "keys": [], "product": None, "users": []}
+    created = {"orders": [], "keys": [], "product": None, "users": [], "pictures": []}
     email = None
 
     try:
@@ -310,6 +338,48 @@ def full_checks(site, aws, outputs):
         check("stock is exactly what the admin set", stock() == 4, stock())
         check("the shop shows the new stock", next(p["stock"] for p in public("GET", "/products")[1]["items"] if p["id"] == pid) == 4)
 
+        print("Product pictures")
+        # As large as a real photo is once the admin page has shrunk it: the upload and the download
+        # both have to cope with that, not just with a one-pixel picture.
+        photo_bytes = base64.b64decode(TINY_JPEG) + os.urandom(400_000)
+        status, product = admin("POST", f"/products/{pid}/pictures", {"data": base64.b64encode(photo_bytes).decode()})
+        check("admin uploads a picture the size of a real photo", status == 201 and len(product.get("pictures") or []) == 1, (status, product))
+        photo = product["pictures"][0]
+        created["pictures"].append(photo)
+        status, product = admin("POST", f"/products/{pid}/pictures", {"data": TINY_PNG})
+        check("a second picture goes after the first", status == 201 and product["pictures"][:1] == [photo] and len(product["pictures"]) == 2, (status, product))
+        drawing = product["pictures"][1]
+        created["pictures"].append(drawing)
+        check("the file type comes from the picture itself", photo.endswith(".jpg") and drawing.endswith(".png"), (photo, drawing))
+        base = public("GET", "/products")[1]["pictureBase"]
+        status, served, headers = fetch(f"{base}/{photo}")
+        check("shoppers can load the picture", status == 200 and headers.get("Content-Type") == "image/jpeg", (status, headers.get("Content-Type")))
+        check("it is served byte for byte as uploaded", served == photo_bytes, len(served))
+        check("it may be cached for a year", "immutable" in (headers.get("Cache-Control") or ""), headers.get("Cache-Control"))
+        check("browsers are told not to guess its type", headers.get("X-Content-Type-Options") == "nosniff")
+        status, served, headers = fetch(f"{base}/{drawing}", accept=None)
+        check("the second picture loads too", status == 200 and headers.get("Content-Type") == "image/png" and served == base64.b64decode(TINY_PNG), (status, headers.get("Content-Type"), len(served)))
+        status, product = admin("PUT", f"/products/{pid}/pictures", {"pictures": [drawing, photo]})
+        check("admin puts the second picture first", status == 200 and product["pictures"] == [drawing, photo], (status, product))
+        in_shop = next(p for p in public("GET", "/products")[1]["items"] if p["id"] == pid)
+        check("the shop lists the pictures in the admin's order", in_shop.get("pictures") == [drawing, photo], in_shop.get("pictures"))
+        check("the order can only name the product's own pictures", admin("PUT", f"/products/{pid}/pictures", {"pictures": [drawing, "p-milk-other.jpg"]})[0] == 400)
+        check("a picture can't be listed twice", admin("PUT", f"/products/{pid}/pictures", {"pictures": [drawing, drawing]})[0] == 400)
+        not_a_picture = base64.b64encode(b"<html><script>alert(1)</script></html>").decode()
+        status, refusal = admin("POST", f"/products/{pid}/pictures", {"data": not_a_picture})
+        check("a file that is not a picture is rejected", status == 400 and "Only JPEG, PNG and WebP" in refusal.get("message", ""), (status, refusal))
+        too_big = base64.b64encode(base64.b64decode(TINY_JPEG) + bytes(1_000_000)).decode()
+        status, refusal = admin("POST", f"/products/{pid}/pictures", {"data": too_big})
+        check("a picture over 1 MB is rejected", status == 400 and "too large" in refusal.get("message", ""), (status, refusal))
+        check("a far larger upload is refused unread", admin("POST", f"/products/{pid}/pictures", {"data": too_big * 2})[0] == 413)
+        after_refusals = next(p for p in public("GET", "/products")[1]["items"] if p["id"] == pid)
+        check("refused uploads add nothing", after_refusals.get("pictures") == [drawing, photo], after_refusals.get("pictures"))
+        check("a customer cannot upload pictures", site.call("POST", f"/api/admin/products/{pid}/pictures", {"data": TINY_JPEG}, token=shopper_token)[0] == 401)
+        status, product = admin("PUT", f"/products/{pid}/pictures", {"pictures": [drawing]})
+        check("admin removes a picture", status == 200 and product["pictures"] == [drawing], (status, product))
+        check("a removed picture can no longer be loaded", fetch(f"{base}/{photo}")[0] == 404)
+        check("the picture that was kept still loads", fetch(f"{base}/{drawing}")[0] == 200)
+
         print("Ordering with an account")
         mine = order_body(items=[{"productId": pid, "qty": 4}])
         status, second = account("POST", "/orders", mine)
@@ -349,12 +419,16 @@ def full_checks(site, aws, outputs):
         print("Admin housekeeping")
         status, hidden = admin("PUT", f"/products/{pid}", {**details, "stock": 7, "active": False})
         check("admin edits and hides a product", status == 200 and hidden["stock"] == 7 and not hidden["active"], (status, hidden))
+        check("editing a product keeps its pictures", hidden.get("pictures") == [drawing], hidden.get("pictures"))
         check("hidden product leaves the shop", all(p["id"] != pid for p in public("GET", "/products")[1]["items"]))
         check("hidden product cannot be ordered", public("POST", "/orders", order_body())[0] == 409)
         status, log = admin("GET", "/audit")
         entries = [e for e in log["items"] if e["actor"] == email]
-        # 1 area + 1 product + 4 status steps + 1 resolution + 2 stock adjustments + 1 cancellation + 1 product edit
-        check("every admin change is in the activity log", len(entries) == 11, len(entries))
+        # 1 area + 1 product + 4 status steps + 1 resolution + 2 stock adjustments + 2 pictures added
+        # + 2 picture changes (reorder, remove) + 1 cancellation + 1 product edit
+        check("every admin change is in the activity log", len(entries) == 15, len(entries))
+        check("log records picture changes", sorted(e["detail"] for e in entries if e["action"] == "PICTURES_CHANGED")
+              == ["Smoke test item: 1 picture removed", "Smoke test item: pictures reordered"])
         adjustments = sorted(e["detail"] for e in entries if e["action"] == "STOCK_ADJUSTED")
         check("log records stock adjustments with their reason", adjustments == ["Smoke test item: stock +4 (Delivery received)", "Smoke test item: stock -1 (Damaged)"], adjustments)
         check("log records stock set by editing a product", any("stock 4 → 7" in e["detail"] for e in entries), [e["detail"] for e in entries])
@@ -364,6 +438,8 @@ def full_checks(site, aws, outputs):
         print("Cleaning up test records")
         for user_pool, username in created["users"]:
             aws.run("cognito-idp", "admin-delete-user", "--user-pool-id", user_pool, "--username", username)
+        for name in created["pictures"]:
+            aws.run("s3api", "delete-object", "--bucket", outputs["PictureBucketName"], "--key", f"products/{name}")
         keys = [("PIN", TEST_PIN)] + [("ORDER", o) for o in created["orders"]] + [("IDEMP", k) for k in created["keys"]]
         if created["product"]:
             keys.append(("PRODUCT", created["product"]))
@@ -374,7 +450,7 @@ def full_checks(site, aws, outputs):
             keys += [("AUDIT", item["sk"]["S"]) for item in entries["Items"]]
         for pk, sk in keys:
             aws.run("dynamodb", "delete-item", payload={"TableName": table, "Key": {"pk": {"S": pk}, "sk": {"S": sk}}})
-        print(f"  removed {len(created['users'])} temporary sign-ins and {len(keys)} test records")
+        print(f"  removed {len(created['users'])} temporary sign-ins, {len(created['pictures'])} test pictures and {len(keys)} test records")
 
 
 def main():

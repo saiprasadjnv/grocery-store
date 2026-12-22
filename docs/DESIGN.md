@@ -25,6 +25,8 @@ flowchart LR
   G -->|"/api/admin/*, /api/account/*<br/>token check"| C["Cognito<br/>admins and customers,<br/>two user pools"]
   G --> L["Lambda function<br/>Java 21, SnapStart"]
   L --> D[("DynamoDB<br/>one table")]
+  L -->|"admin uploads"| S[("S3 bucket<br/>product pictures, private")]
+  B -->|pictures| P["API Gateway REST API<br/>read-only S3 proxy"] --> S
 ```
 
 - **One Lambda function** answers everything. Addresses under `/api` are the API; anything else is
@@ -42,11 +44,13 @@ flowchart LR
   are invited by email. Because the pools are separate, a token from the open-sign-up pool can
   never satisfy the admin check, by construction rather than by a rule in code.
 - **DynamoDB** holds all data in one pay-per-request table.
+- **S3** holds product pictures in a private bucket, read by shoppers through a second, read-only
+  API Gateway address. See "Product pictures" below.
 - **CloudFront** is optional (`-c cdn=true`). It needs no code change: the function already marks
   which files may be cached and for how long, and CloudFront simply obeys.
 
-Everything is defined with CDK in `infra/`, in one stack made of five small constructs
-(`Database`, `CustomerAuth`, `AdminAuth`, `Backend`, `Cdn`).
+Everything is defined with CDK in `infra/`, in one stack made of six small constructs
+(`Database`, `Pictures`, `CustomerAuth`, `AdminAuth`, `Backend`, `Cdn`).
 
 ### Delivery pipeline
 
@@ -63,11 +67,39 @@ deploy. Deployments run one at a time.
 
 ### Why not S3 + CloudFront for the website?
 
-That is the usual pattern, and CloudFront would be the only way to serve a private S3 bucket over
+That is the usual pattern, and CloudFront is the usual way to serve a private S3 bucket over
 HTTPS. But AWS doesn't let a brand-new account create CloudFront resources until Support has
 verified it, which can take days. Serving the site from the function works on day one, costs
 effectively nothing at this scale (three small requests per first visit, then the browser's cache),
 and leaves CloudFront as a switch to flip later rather than something the shop depends on.
+
+### Product pictures
+
+An admin uploads pictures for a product and puts them in order; shoppers scroll through them in
+that order.
+
+- **Where they live.** A private S3 bucket: public access is blocked, it is encrypted, and it
+  accepts HTTPS only. Each picture is one file, `products/<product ID>-<random>.<type>`.
+- **How shoppers get them.** Through a small API Gateway REST API whose single route,
+  `GET /{file}`, reads `products/{file}` from the bucket with a role that can do only that. It
+  can't list files or reach anything outside that folder, and it has its own request-rate cap.
+  The alternatives were worse here: a public bucket gives up the "nothing is public" default and
+  has no rate cap; serving pictures through the Lambda function would spend its ten simultaneous
+  requests on a single page of thumbnails; and CloudFront, the usual answer, isn't available to a
+  new account (see above). Moving to CloudFront later changes one setting, the address pictures
+  are served from, and nothing in the code.
+- **How they get there.** The admin page shrinks the picture in the browser (longest side 1200
+  pixels, JPEG) and sends it to the API as base64 text; the function checks it and writes it to
+  S3. Uploading straight to S3 with a pre-signed address would allow bigger files, but then
+  nothing checks the file before it is stored. At a few hundred kilobytes a picture, the simple
+  route is well inside API Gateway's and Lambda's size limits.
+- **What is checked.** Size (1 MB), and that the file's first bytes are those of a JPEG, PNG or
+  WebP image. The type is taken from those bytes, never from the upload's name or declared type,
+  so a web page or script can't be stored and then served as if it were a picture.
+- **Order.** The product record holds the list of its pictures' file names, in display order.
+  Reordering rewrites that list; no file moves. At most 8 pictures a product.
+- **Caching.** A file name is never reused, so pictures are served with a one-year `immutable`
+  cache. A shopper's browser downloads each picture once.
 
 ## 3. Performance
 
@@ -90,7 +122,7 @@ One table. The partition key `pk` is the kind of record and the sort key `sk` is
 
 | `pk` | `sk` | Holds |
 | --- | --- | --- |
-| `PRODUCT` | product ID | SKU, name, category, unit, price, stock, visible, emoji or photo link |
+| `PRODUCT` | product ID | SKU, name, category, unit, price, stock, visible, emoji or photo link, and the file names of its uploaded pictures in display order |
 | `PIN` | PIN code | delivery fee, delivery window, active |
 | `ORDER` | order ID | status, customer, lines with prices as charged, totals, payment status, courier, tracking number, timeline, complaint, and for account orders the account's ID and email |
 | `IDEMP` | idempotency key | the order it produced; deleted automatically after two days |
@@ -102,6 +134,9 @@ One table. The partition key `pk` is the kind of record and the sort key `sk` is
   because for a guest the ID is also the key to the order.
 - **My orders** uses one secondary index, `byAccount` (account ID, then order ID). Only orders
   that have an account ID appear in it, so guest orders add nothing to it.
+- The pictures themselves are files in S3; the table holds only their names. The product list
+  the shop loads says once where pictures are served from (`pictureBase`), and a picture's address
+  is that plus its file name.
 - Putting every record of a kind under one partition key is right for a single shop. If order
   volume ever approaches DynamoDB's per-partition limits (thousands of writes a second), split the
   `ORDER` key by day; nothing else changes.
@@ -115,8 +150,14 @@ One table. The partition key `pk` is the kind of record and the sort key `sk` is
   bad connection returns the first order instead of creating a second.
 - **Status changes** only succeed if the order is still in the status the admin saw, so two admins
   can't both act on it. Cancelling before dispatch returns stock in the same transaction.
-- **Editing a product** only succeeds if stock is still what the admin saw, so an order arriving
-  mid-edit isn't overwritten.
+- **Editing a product** only succeeds if stock and pictures are still what the admin saw, so an
+  order arriving or a picture added mid-edit isn't overwritten. Editing never changes pictures.
+- **Adding a picture** appends its name to the product in one atomic update that is refused at 8
+  pictures, so two uploads at once can't lose one or exceed the limit. The file is stored first
+  and deleted again if the update is refused.
+- **Reordering or removing pictures** only succeeds if the product's pictures are still the ones
+  the admin was looking at. Removed files are deleted from S3 after the change is saved; if that
+  delete fails, an unused file is left behind and nothing is shown wrongly.
 - **Adjusting stock** adds or subtracts a difference in a single atomic update, refused if it
   would take stock below zero. It can't lose an order that arrives at the same moment, which is
   why it is the everyday way to book stock in and out.
@@ -140,6 +181,8 @@ All under `/api`. Bodies are JSON.
 | `POST /account/orders/{id}/issues` | customer | Report a problem with one of my orders |
 | `GET /admin/products`, `POST /admin/products`, `PUT /admin/products/{id}` | admin | Catalog; set prices, details and stock |
 | `POST /admin/products/{id}/stock` | admin | Adjust stock by a difference (`change`, optional `reason`) |
+| `POST /admin/products/{id}/pictures` | admin | Add a picture (`data`: the file as base64 text). It goes after the existing ones |
+| `PUT /admin/products/{id}/pictures` | admin | Set the pictures' order (`pictures`: file names). One left out of the list is removed |
 | `GET /admin/orders?status=` | admin | Newest 200 orders |
 | `PATCH /admin/orders/{id}/status` | admin | Move an order along; dispatch needs `courier` and `trackingRef` |
 | `PATCH /admin/orders/{id}/issue` | admin | Resolve a complaint: refund, replacement or rejected |
@@ -148,6 +191,9 @@ All under `/api`. Bodies are JSON.
 
 Order statuses: `PLACED → ACCEPTED → PACKED → DISPATCHED → DELIVERED`, with `CANCELLED` possible
 from any status before `DELIVERED`.
+
+Both product lists answer `{ items, pictureBase }`. Pictures are fetched from
+`<pictureBase>/<file name>`, which is a separate address, not under `/api`.
 
 ## 6. Security
 
@@ -177,7 +223,21 @@ from any status before `DELIVERED`.
 - Request rate is capped at API Gateway (50 a second, bursts of 100).
 - The database has point-in-time recovery (restore to any minute of the last 35 days) and deletion
   protection, and survives deletion of the stack.
-- The function's permissions are limited to reading and writing its own table.
+- The function's permissions are limited to reading and writing its own table and to adding and
+  deleting files in the pictures folder of the pictures bucket.
+- **Pictures.** Only a signed-in admin can upload, and what is stored is checked first (see
+  "Product pictures" in section 2). The bucket is private; the picture address can read one named
+  file from one folder and can't list them. Pictures are served with `X-Content-Type-Options:
+  nosniff`, from a different address than the shop, so even a file that got past the checks could
+  not run as a script in the shop's pages. S3's own error messages, which name the bucket, are
+  replaced by an empty "not found". Picture file names include a random part, but treat pictures
+  as public: anyone with a picture's address can load it, as with any shop.
+- The role API Gateway uses to read pictures can be assumed by the API Gateway service. Its trust
+  policy can't be narrowed to this account or this API, because API Gateway doesn't supply the
+  condition keys (`aws:SourceAccount`, `aws:SourceArn`) for integration roles; what the role can
+  do is narrow instead.
+- Not turned on, and worth adding before a real launch: S3 server access logs or CloudTrail data
+  events for the pictures bucket, and access logs for both API Gateway addresses.
 
 ### Adding online payments later
 
@@ -204,7 +264,7 @@ downstream changes. The CDK code and the steps are in the placeholder block of
 
 | ID | Requirement | Status |
 | --- | --- | --- |
-| FR-01 | Catalog and stock | **Done.** Photo is a link, not an upload. |
+| FR-01 | Catalog and stock | **Done.** Up to 8 uploaded pictures a product, in an order the admin chooses. |
 | FR-02 | Cart and checkout | **Done.** |
 | FR-03 | Payment | **COD only.** Gateway deferred (section 6). |
 | FR-04 | Orders | **Done.** |
@@ -233,3 +293,10 @@ few thousand orders a month) Lambda, API Gateway, DynamoDB and Cognito usage is 
 inside or close to AWS's free allowances; expect the monthly bill to be a small fraction of the
 ₹4,000 the original plan set aside for hosting. Check current AWS pricing before relying on a figure.
 The things that would add cost are a custom domain, SMS, and CloudFront at high traffic.
+
+Product pictures add S3 storage and, each time a browser first loads a picture, one request to the
+picture address and the download itself. Pictures are a few hundred kilobytes each and browsers
+keep them for a year, so this grows with new visitors rather than with page views. The picture
+address is a REST API, which is priced differently from the HTTP API in front of the shop. Current
+prices: [S3](https://aws.amazon.com/s3/pricing/) and
+[API Gateway](https://aws.amazon.com/api-gateway/pricing/).

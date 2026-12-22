@@ -26,7 +26,7 @@ class PricingTest {
             "hidden", product("hidden", "Old stock", 5000, 9, false));
 
     private static Product product(String id, String title, long price, long stock, boolean active) {
-        return new Product(id, "SKU-" + id, title, "Test", "1 unit", price, stock, active, "", "", "2026-01-01T00:00:00Z");
+        return new Product(id, "SKU-" + id, title, "Test", "1 unit", price, stock, active, "", "", "2026-01-01T00:00:00Z", null);
     }
 
     private static Quote quote(Serviceability area, CartItem... items) {

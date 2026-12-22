@@ -32,12 +32,26 @@ class ItemsTest {
 
     @Test
     void productSurvivesARoundTrip() {
-        Product product = new Product("p-milk", "DAI-001", "Toned Milk", "Dairy", "500 ml", 2800, 50, true, "🥛", "", "2026-01-01T00:00:00Z");
+        Product product = new Product("p-milk", "DAI-001", "Toned Milk", "Dairy", "500 ml", 2800, 50, true, "🥛", "", "2026-01-01T00:00:00Z",
+                List.of("p-milk-front.jpg", "p-milk-back.png"));
         Map<String, AttributeValue> item = Items.write(product);
         assertFalse(item.containsKey("id"), "the id is the sort key, not an attribute");
         assertEquals("2800", item.get("price").n());
         assertEquals(Boolean.TRUE, item.get("active").bool());
         assertEquals(product, roundTrip(product, "p-milk", Product.class));
+    }
+
+    @Test
+    void picturesKeepTheirOrderAndAProductWithoutAnyStoresNothing() {
+        Product product = new Product("p-milk", "DAI-001", "Toned Milk", "Dairy", "500 ml", 2800, 50, true, "🥛", "", "2026-01-01T00:00:00Z",
+                List.of("c.jpg", "a.jpg", "b.jpg"));
+        Map<String, AttributeValue> item = Items.write(product);
+        assertEquals(List.of("c.jpg", "a.jpg", "b.jpg"), item.get("pictures").l().stream().map(AttributeValue::s).toList());
+        assertEquals(List.of("c.jpg", "a.jpg", "b.jpg"), roundTrip(product, "p-milk", Product.class).pictureList());
+
+        Product plain = new Product("p-rice", "STA-001", "Rice", "Staples", "5 kg", 32050, 2, true, "", "", "2026-01-01T00:00:00Z", null);
+        assertFalse(Items.write(plain).containsKey("pictures"));
+        assertEquals(List.of(), roundTrip(plain, "p-rice", Product.class).pictureList());
     }
 
     @Test

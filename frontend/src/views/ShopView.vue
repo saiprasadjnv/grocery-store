@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { cart, cartCount, setQty } from '../stores/cart';
-import { catalog, loadCatalog } from '../stores/catalog';
+import { catalog, loadCatalog, picturesOf } from '../stores/catalog';
 import { rupees } from '../utils/format';
+import ProductGallery from '../components/ProductGallery.vue';
 import QtyStepper from '../components/QtyStepper.vue';
 
 const search = ref('');
@@ -17,6 +18,20 @@ const visible = computed(() => {
   );
 });
 const cartTotal = computed(() => catalog.items.reduce((sum, p) => sum + (cart.lines[p.id] || 0) * p.price, 0));
+
+// Tapping a picture opens the product's pictures larger, starting at the one tapped.
+const viewing = ref(null); // { product, start }
+const closeButton = ref(null);
+async function view(product, start) {
+  viewing.value = { product, start };
+  await nextTick();
+  closeButton.value?.focus();
+}
+const onKey = (event) => {
+  if (event.key === 'Escape') viewing.value = null;
+};
+onMounted(() => window.addEventListener('keydown', onKey));
+onUnmounted(() => window.removeEventListener('keydown', onKey));
 </script>
 
 <template>
@@ -43,7 +58,8 @@ const cartTotal = computed(() => catalog.items.reduce((sum, p) => sum + (cart.li
     <div class="grid">
       <article v-for="p in visible" :key="p.id" class="card" :class="{ out: p.stock <= 0 }">
         <div class="thumb">
-          <img v-if="p.imageUrl" :src="p.imageUrl" :alt="p.title" loading="lazy" />
+          <ProductGallery v-if="p.pictures?.length" :pictures="picturesOf(p)" :alt="p.title" @open="(i) => view(p, i)" />
+          <img v-else-if="p.imageUrl" :src="p.imageUrl" :alt="p.title" loading="lazy" />
           <span v-else aria-hidden="true">{{ p.emoji || '🛒' }}</span>
         </div>
         <h2>{{ p.title }}</h2>
@@ -55,6 +71,17 @@ const cartTotal = computed(() => catalog.items.reduce((sum, p) => sum + (cart.li
           <button v-else type="button" class="btn small" @click="setQty(p.id, 1, p.stock)">Add</button>
         </div>
       </article>
+    </div>
+
+    <div v-if="viewing" class="viewer" role="dialog" aria-modal="true" :aria-label="`Pictures of ${viewing.product.title}`" @click.self="viewing = null">
+      <div class="viewer-box">
+        <button ref="closeButton" type="button" class="viewer-close" aria-label="Close pictures" @click="viewing = null">×</button>
+        <ProductGallery :pictures="picturesOf(viewing.product)" :alt="viewing.product.title" :start="viewing.start" />
+        <p>
+          <strong>{{ viewing.product.title }}</strong>
+          <span class="muted"> {{ viewing.product.unit }} · {{ rupees(viewing.product.price) }}</span>
+        </p>
+      </div>
     </div>
 
     <a v-if="cartCount" href="#/cart" class="cart-bar">

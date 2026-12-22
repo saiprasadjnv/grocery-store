@@ -10,6 +10,7 @@ import com.grocery.error.ApiException;
 
 /** One API call, independent of how it reached us (API Gateway today). */
 public final class Request {
+    /** Request bodies are small JSON documents. Anything longer is refused without being read. */
     private static final int MAX_BODY_CHARS = 20_000;
 
     private final String method;
@@ -63,8 +64,13 @@ public final class Request {
     }
 
     public <T> T body(Class<T> type) {
+        return body(type, MAX_BODY_CHARS);
+    }
+
+    /** For the few calls that carry more than a small JSON document, such as a picture upload. */
+    public <T> T body(Class<T> type, int maxChars) {
         if (body == null || body.isBlank()) throw new ApiException(400, "A JSON body is required.");
-        if (body.length() > MAX_BODY_CHARS) throw new ApiException(413, "The request is too large.");
+        if (body.length() > maxChars) throw new ApiException(413, "The request is too large.");
         try {
             T value = Json.MAPPER.readValue(body, type);
             if (value == null) throw new ApiException(400, "A JSON body is required.");

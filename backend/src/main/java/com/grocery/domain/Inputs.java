@@ -33,4 +33,10 @@ public final class Inputs {
     public record StockChange(Long change, String reason) {}
 
     public record AreaDetails(Long deliveryFee, String eta, Boolean active) {}
+
+    /** data is the picture file, base64-encoded. */
+    public record PictureUpload(String data) {}
+
+    /** The product's pictures in the order to show them. Leaving one out removes it. */
+    public record PictureOrder(List<String> pictures) {}
 }

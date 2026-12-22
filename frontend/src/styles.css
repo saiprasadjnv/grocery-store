@@ -890,3 +890,216 @@ th {
   font-weight: 400;
   color: var(--muted);
 }
+
+/* ---------- Product pictures ---------- */
+/* The gallery takes its size from where it is put (a product card's picture box, or the large
+   viewer). The strip fills it exactly, so a tall or wide picture can never stretch it. */
+.gallery {
+  position: relative;
+  width: 100%;
+}
+
+.thumb {
+  position: relative;
+}
+
+.thumb .gallery {
+  position: absolute;
+  inset: 0;
+  font-size: 1rem;
+}
+
+/* The pictures sit side by side; the strip scrolls sideways and stops on each one. */
+.gallery-strip {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.gallery-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.gallery-strip img {
+  flex: 0 0 100%;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  scroll-snap-align: start;
+  cursor: zoom-in;
+}
+
+.gallery-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1.9rem;
+  height: 1.9rem;
+  display: grid;
+  place-items: center;
+  padding: 0 0 0.15rem;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 1.3rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.gallery-nav.prev {
+  left: 0.3rem;
+}
+
+.gallery-nav.next {
+  right: 0.3rem;
+}
+
+.gallery-nav:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.gallery-count {
+  position: absolute;
+  right: 0.35rem;
+  bottom: 0.35rem;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(27, 42, 33, 0.72);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+/* A product's pictures, larger, over the page. */
+.viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(27, 42, 33, 0.78);
+}
+
+.viewer-box {
+  position: relative;
+  width: min(42rem, 100%);
+  padding: 0.75rem;
+  background: var(--card);
+  border-radius: var(--radius);
+}
+
+.viewer-box .gallery {
+  aspect-ratio: 4 / 3;
+  max-height: 70vh;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #f3f0e7;
+}
+
+.viewer-box .gallery-strip img {
+  object-fit: contain;
+  cursor: default;
+}
+
+.viewer-box .gallery-nav {
+  width: 2.4rem;
+  height: 2.4rem;
+  font-size: 1.6rem;
+}
+
+.viewer-box p {
+  margin: 0.6rem 0 0;
+}
+
+.viewer-box p .muted {
+  margin-left: 0.4rem;
+}
+
+.viewer-close {
+  position: absolute;
+  top: 1.1rem;
+  right: 1.1rem;
+  z-index: 1;
+  width: 2.2rem;
+  height: 2.2rem;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: var(--shadow);
+  font-size: 1.4rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* Admin: a product's pictures, in order. */
+.panel.pictures {
+  margin-bottom: 1rem;
+}
+
+.panel.pictures h2 {
+  margin-top: 0;
+}
+
+.picture-list {
+  list-style: none;
+  margin: 0.75rem 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 0.75rem;
+}
+
+.picture-list li {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.picture-list img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: #f3f0e7;
+}
+
+.picture-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.6rem;
+  padding: 0.4rem 0.5rem 0.5rem;
+}
+
+.picture-tools > span {
+  flex: 0 0 100%;
+}
+
+.picture-tools .link:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+img.mini {
+  width: 1.8rem;
+  height: 1.8rem;
+  object-fit: cover;
+  border-radius: 6px;
+  vertical-align: middle;
+}
+
+/* On a phone the shopper swipes, and arrows would cover much of a small picture. The large
+   viewer keeps its arrows. */
+@media (hover: none) and (pointer: coarse) {
+  .thumb .gallery-nav {
+    display: none;
+  }
+}

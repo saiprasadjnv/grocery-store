@@ -10,6 +10,7 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
+import { Pictures } from './pictures';
 
 const JAR = path.join(__dirname, '../../../backend/target/grocery-api.jar');
 
@@ -23,6 +24,7 @@ export interface BackendProps {
   readonly table: dynamodb.ITable;
   readonly admins: SignIn;
   readonly customers: SignIn;
+  readonly pictures: Pictures;
 }
 
 /**
@@ -55,6 +57,9 @@ export class Backend extends Construct {
         ADMIN_CLIENT_ID: props.admins.webClient.userPoolClientId,
         CUSTOMER_USER_POOL_ID: props.customers.userPool.userPoolId,
         CUSTOMER_CLIENT_ID: props.customers.webClient.userPoolClientId,
+        // Where admins' product pictures are saved, and the address shoppers load them from.
+        PICTURE_BUCKET: props.pictures.bucket.bucketName,
+        PICTURE_BASE_URL: props.pictures.baseUrl,
       },
       logGroup: new logs.LogGroup(this, 'Logs', {
         retention: logs.RetentionDays.ONE_MONTH,
@@ -63,6 +68,7 @@ export class Backend extends Construct {
     });
     Annotations.of(this.fn).acknowledgeWarning('@aws-cdk/aws-lambda:snapStartRequirePublish');
     props.table.grantReadWriteData(this.fn);
+    props.pictures.grantManage(this.fn);
 
     // SnapStart only applies to published versions, so traffic goes to an alias of the latest one.
     const live = new lambda.Alias(this, 'Live', { aliasName: 'live', version: this.fn.currentVersion });

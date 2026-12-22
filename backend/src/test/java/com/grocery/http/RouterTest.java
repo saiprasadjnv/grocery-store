@@ -84,4 +84,15 @@ class RouterTest {
             assertEquals(bad != null && bad.length() > 20_000 ? 413 : 400, e.status);
         }
     }
+
+    @Test
+    void aCallCanAllowALongerBodyThanUsual() {
+        record Upload(String data) {}
+        String picture = "A".repeat(400_000); // about the size of a real photo, as base64 text
+        Request request = new Request("POST", List.of("x"), Map.of(), "{\"data\":\"" + picture + "\"}", null);
+
+        assertEquals(413, assertThrows(ApiException.class, () -> request.body(Upload.class)).status);
+        assertEquals(picture, request.body(Upload.class, 2_000_000).data());
+        assertEquals(413, assertThrows(ApiException.class, () -> request.body(Upload.class, 300_000)).status);
+    }
 }

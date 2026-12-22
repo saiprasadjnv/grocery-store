@@ -2,11 +2,11 @@
 
 A working online grocery shop: customers browse, check delivery to their PIN code and order with
 cash on delivery, as a guest or with an account; the shop owner manages products, stock, delivery
-areas and orders from a separate admin page.
+areas, product pictures and orders from a separate admin page.
 
 - **Frontend:** Vue 3 (Vite), one responsive web app for phones and desktops
 - **Backend:** Java 21 on AWS Lambda, no framework
-- **Data:** one DynamoDB table
+- **Data:** one DynamoDB table; product pictures in a private S3 bucket
 - **Sign-in:** Amazon Cognito, with customers and admins in two separate user pools
 - **Infrastructure:** AWS CDK (TypeScript)
 
@@ -23,11 +23,17 @@ flowchart LR
   G -->|"/api/admin/*<br/>/api/account/*"| C["Cognito<br/>checks the sign-in token"]
   G --> L["Lambda function<br/>Java 21"]
   L --> D[("DynamoDB")]
+  L -->|"admin uploads"| S[("S3 bucket<br/>product pictures, private")]
+  B -->|pictures| P["Picture address<br/>API Gateway, read-only"] --> S
 ```
 
 One Lambda function serves both the website and the API (`/api/*`), so there is a single address
 and a single thing to deploy. The website is two pages: the shop at `/` and the admin screens at
 `/admin`. The shop does not link to the admin page or load its code.
+
+Product pictures are the one thing the function doesn't serve. They sit in a private S3 bucket and
+shoppers' browsers load them from a second, read-only address that can do nothing but hand out a
+picture by its file name.
 
 ## What's in the repository
 
@@ -36,10 +42,11 @@ backend/    Java API and website host (Maven)
   src/main/java/com/grocery/
     Handler.java      Lambda entry point
     ApiRoutes.java    every API address in one place
-    domain/           records (Product, Order, ...), order statuses, input validation
+    domain/           records (Product, Order, ...), order statuses, input validation,
+                      checks on uploaded pictures
     service/          catalog, checkout, orders, delivery areas, audit log,
                       PaymentGateway (placeholder)
-    store/            DynamoDB access
+    store/            DynamoDB access, picture storage (S3)
     http/             router, request parsing, who is signed in, static website
     error/            ApiException
   src/test/           unit tests
@@ -47,14 +54,17 @@ frontend/   Vue storefront and admin screens (Vite), built as two pages
   index.html, src/main.js, src/App.vue             the shop, served at /
   admin/index.html, src/admin.js, src/AdminApp.vue the admin page, served at /admin
   src/views/          Shop, Cart, Track order, Account (sign-in and My orders), Admin
-  src/components/     order details, account forms, quantity stepper, admin tabs
+  src/components/     product picture gallery, order details, account forms, quantity
+                      stepper, admin tabs (including the picture manager)
   src/services/       API client, customer sign-in, admin sign-in
   src/stores/         cart, catalog
+  src/utils/          money and date formats, shrinking a picture before upload
   tests/              component tests
 infra/      AWS CDK app
   lib/grocery-stack.ts        the shop's stack
   lib/deploy-access-stack.ts  optional: the role GitHub Actions deploys with
-  lib/constructs/             database, customer sign-in, admin sign-in, backend, optional CDN
+  lib/constructs/             database, pictures, customer sign-in, admin sign-in, backend,
+                              optional CDN
   lib/seed-data.ts            sample products and PIN codes
 scripts/    build, deploy, turn on continuous deployment, invite an admin, end-to-end test
 .github/    the CI/CD workflow
@@ -98,9 +108,9 @@ scripts/smoke_test.py --profile <name>          # read-only, safe on a live shop
 scripts/smoke_test.py --profile <name> --full   # also runs test orders through the whole workflow
 ```
 
-`--full` creates a temporary admin, two temporary customers, a product, a delivery area, a guest
-order and an account order, and deletes all of them when it finishes. The temporary sign-ins are
-created without sending any email.
+`--full` creates a temporary admin, two temporary customers, a product with two pictures, a
+delivery area, a guest order and an account order, and deletes all of them when it finishes. The
+temporary sign-ins are created without sending any email.
 
 ### Deploy automatically from GitHub (optional)
 
@@ -168,6 +178,8 @@ GitHub Actions builds and tests both and synthesizes the CDK app on every push a
 **Customers**
 
 - Browse and search the catalog; sold-out items can't be added.
+- **Look through each product's pictures.** Swipe on a phone, or use the arrows or arrow keys, to
+  move through them in the order the shop chose. Tapping a picture opens them larger.
 - See the delivery fee and delivery window for their PIN code before ordering; unserved PIN codes can't order.
 - Pay cash on delivery.
 - **Order with an account.** Create one with an email address and password (a code is emailed to
@@ -190,6 +202,11 @@ GitHub Actions builds and tests both and synthesizes the CDK app on every push a
   in. Editing a product sets prices, details and an absolute stock figure. Stock goes down
   automatically with each order, and sold-out items can't be ordered.
 - Add and hide products.
+- **Upload product pictures and choose their order.** Open a product with **Edit**, then
+  **Add pictures** (several at once is fine). **← Earlier** and **Later →** set the order
+  shoppers see, and the first picture is the one shown in the shop's grid; **Remove** takes one
+  away. Each change is saved straight away. A product can have up to 8 pictures. A product
+  without any shows its photo link or emoji, as before.
 - Manage delivery PIN codes, fees and delivery windows.
 - Resolve reported problems as refund, replacement or rejected.
 - See which orders came from an account and which from a guest.
@@ -224,9 +241,8 @@ Each of these has a placeholder in the code marked `TODO(...)`, with the steps w
   - [ ] let a signed-in customer add an earlier guest order to their account;
   - [ ] save delivery addresses to the account (today they are remembered in the browser).
 
-Also not built: SMS or WhatsApp notifications, photo upload (products take a photo link or an
-emoji), and a screen for admins to set up an authenticator app. See
-[docs/DESIGN.md](docs/DESIGN.md).
+Also not built: SMS or WhatsApp notifications, and a screen for admins to set up an authenticator
+app. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Operating notes
 
@@ -238,6 +254,17 @@ emoji), and a screen for admins to set up an authenticator app. See
 - **Simultaneous requests.** A new AWS account lets Lambda handle 10 requests at the same moment.
   That is plenty for a small shop. AWS raises the limit as usage grows, and you can ask for more in
   the Service Quotas console (Lambda, "Concurrent executions").
+- **Pictures.** The admin page shrinks each picture to at most 1200 pixels on its long side and
+  converts it to JPEG before uploading, so a phone photo of several megabytes arrives as a few
+  hundred kilobytes. The server accepts JPEG, PNG and WebP up to 1 MB, decides the type from the
+  file's contents, and refuses anything else. Every picture gets a new file name that is never
+  reused, so browsers keep it for a year; replacing a picture means uploading the new one and
+  removing the old. The picture address allows 100 requests a second (bursts of 200).
+- **Picture storage is kept** if the stack is deleted, like the orders table, and a removed
+  picture's file is deleted from it. Storage and downloads are billed by use: see
+  [S3 pricing](https://aws.amazon.com/s3/pricing/) and
+  [API Gateway pricing](https://aws.amazon.com/api-gateway/pricing/) (the picture address is a
+  REST API).
 - **Money** is stored in paise. The admin screen takes and shows rupees.
 - **Customer sign-in lasts a day.** The browser keeps only a one-day sign-in token, so a customer
   signs in again the next day.
@@ -253,7 +280,8 @@ emoji), and a screen for admins to set up an authenticator app. See
 cd infra && npx cdk destroy --profile <name>
 ```
 
-This removes everything except the DynamoDB table and the customer accounts (the customer user
-pool), which are kept on purpose. To delete the table too, turn off its deletion protection in the
-DynamoDB console and delete it there; delete the user pool in the Cognito console. If you turned on
-deployment from GitHub, also remove its role as described above.
+This removes everything except the DynamoDB table, the pictures bucket and the customer accounts
+(the customer user pool), which are kept on purpose. To delete the table too, turn off its deletion
+protection in the DynamoDB console and delete it there; empty and delete the bucket in the S3
+console; delete the user pool in the Cognito console. If you turned on deployment from GitHub, also
+remove its role as described above.

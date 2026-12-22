@@ -4,13 +4,16 @@ import { adminSignIn } from '../../services/adminAuth';
 import { api } from '../../services/api';
 import { loadCatalog } from '../../stores/catalog';
 import { rupees } from '../../utils/format';
+import ProductPictures from './ProductPictures.vue';
 
 const products = ref([]);
+const pictureBase = ref(''); // where uploaded pictures are served from
 const loading = ref(true);
 const error = ref('');
 const editing = ref(null);
 const saving = ref(false);
 const saveError = ref('');
+const justAdded = ref(false);
 
 const categories = computed(() => [...new Set(products.value.map((p) => p.category))]);
 
@@ -50,7 +53,12 @@ async function load() {
   loading.value = true;
   error.value = '';
   try {
-    products.value = (await api('/admin/products', { signIn: adminSignIn })).items;
+    const data = await api('/admin/products', { signIn: adminSignIn });
+    products.value = data.items;
+    pictureBase.value = data.pictureBase || '';
+    // If the product being edited was reloaded, show its pictures as they are now.
+    const fresh = editing.value?.id && data.items.find((p) => p.id === editing.value.id);
+    if (fresh) editing.value.pictures = fresh.pictures;
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -59,14 +67,29 @@ async function load() {
 }
 onMounted(load);
 
+/** " · 3 pictures" for the product list; nothing for a product without pictures. */
+function pictureCount(p) {
+  const n = p.pictures?.length;
+  return n ? ` · ${n} ${n === 1 ? 'picture' : 'pictures'}` : '';
+}
+
+// A picture was added, moved or removed: the server has already saved it.
+function picturesChanged(updated) {
+  products.value = products.value.map((p) => (p.id === updated.id ? updated : p));
+  if (editing.value?.id === updated.id) editing.value.pictures = updated.pictures;
+  loadCatalog(true); // refresh the storefront copy too
+}
+
 function add() {
   adjusting.value = null;
   saveError.value = '';
+  justAdded.value = false;
   editing.value = { id: null, title: '', sku: '', category: '', unit: '', priceRupees: '', stock: 0, emoji: '', imageUrl: '', active: true };
 }
 function edit(p) {
   adjusting.value = null;
   saveError.value = '';
+  justAdded.value = false;
   editing.value = { ...p, priceRupees: p.price / 100 };
   window.scrollTo(0, 0);
 }
@@ -76,7 +99,7 @@ async function save() {
   saving.value = true;
   saveError.value = '';
   try {
-    await api(e.id ? `/admin/products/${e.id}` : '/admin/products', {
+    const saved = await api(e.id ? `/admin/products/${e.id}` : '/admin/products', {
       method: e.id ? 'PUT' : 'POST',
       signIn: adminSignIn,
       body: {
@@ -91,7 +114,9 @@ async function save() {
         active: e.active,
       },
     });
-    editing.value = null;
+    // A new product stays open, now that it exists, so pictures can be added to it.
+    justAdded.value = !e.id;
+    editing.value = e.id ? null : { ...saved, priceRupees: saved.price / 100 };
     await load();
     loadCatalog(true); // refresh the storefront copy too
   } catch (err) {
@@ -120,12 +145,16 @@ async function save() {
       <label>Emoji <input v-model.trim="editing.emoji" maxlength="8" placeholder="Shown if there is no photo" /></label>
       <label>Photo link <input v-model.trim="editing.imageUrl" type="url" maxlength="300" placeholder="https://… (optional)" /></label>
       <label class="check"><input v-model="editing.active" type="checkbox" /> Show in the shop</label>
+      <p v-if="justAdded" class="notice ok">Product added. You can add its pictures below.</p>
       <p v-if="saveError" class="notice error">{{ saveError }}</p>
       <p class="actions">
         <button class="btn" :disabled="saving">{{ saving ? 'Saving…' : 'Save' }}</button>
-        <button type="button" class="btn ghost" @click="editing = null">Cancel</button>
+        <button type="button" class="btn ghost" @click="editing = null">{{ justAdded ? 'Done' : 'Cancel' }}</button>
       </p>
+      <p v-if="!editing.id" class="muted small-text">Save the product first; then you can upload its pictures.</p>
     </form>
+
+    <ProductPictures v-if="editing?.id" :product="editing" :base="pictureBase" @update="picturesChanged" @reload="load" />
 
     <form v-if="adjusting" class="form panel grid-form" @submit.prevent="applyAdjustment">
       <h2>Adjust stock: {{ adjusting.product.title }} <span class="muted">({{ adjusting.product.stock }} in stock)</span></h2>
@@ -155,7 +184,11 @@ async function save() {
         </thead>
         <tbody>
           <tr v-for="p in products" :key="p.id">
-            <td>{{ p.emoji }} {{ p.title }} <span class="muted">{{ p.unit }}</span></td>
+            <td>
+              <img v-if="p.pictures?.length" class="mini" :src="`${pictureBase}/${p.pictures[0]}`" alt="" loading="lazy" />
+              <template v-else>{{ p.emoji }}</template>
+              {{ p.title }} <span class="muted">{{ p.unit }}{{ pictureCount(p) }}</span>
+            </td>
             <td>{{ p.sku }}</td>
             <td>{{ p.category }}</td>
             <td class="num">{{ rupees(p.price) }}</td>

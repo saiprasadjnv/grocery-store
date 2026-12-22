@@ -24,9 +24,10 @@ import com.grocery.service.CatalogService;
 import com.grocery.service.CheckoutService;
 import com.grocery.service.DeliveryService;
 import com.grocery.service.OrderService;
+import com.grocery.store.PictureStore;
 import com.grocery.store.Table;
 
-import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
+import software.amazon.awssdk.core.exception.SdkException;
 
 /**
  * The Lambda entry point. One function answers everything: addresses under /api go to the API,
@@ -44,7 +45,8 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
     public Handler() {
         Table table = new Table(System.getenv("TABLE_NAME"));
         AuditLog audit = new AuditLog(table);
-        CatalogService catalog = new CatalogService(table, audit);
+        PictureStore pictures = new PictureStore(System.getenv("PICTURE_BUCKET"), System.getenv("PICTURE_BASE_URL"));
+        CatalogService catalog = new CatalogService(table, audit, pictures);
         DeliveryService delivery = new DeliveryService(table, audit);
         CheckoutService checkout = new CheckoutService(table, catalog, delivery);
         OrderService orders = new OrderService(table, catalog, audit);
@@ -68,8 +70,8 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
             Map<String, Object> body = new LinkedHashMap<>(e.details);
             body.put("message", e.getMessage());
             return json(e.status, body);
-        } catch (DynamoDbException e) {
-            context.getLogger().log("Database error on " + method + " " + path + ": " + stackTrace(e));
+        } catch (SdkException e) { // the database or the picture storage failed or is throttling
+            context.getLogger().log("Storage error on " + method + " " + path + ": " + stackTrace(e));
             return json(503, Map.of("message", "We're busy right now. Please try again in a moment."));
         } catch (RuntimeException e) {
             context.getLogger().log("Unexpected error on " + method + " " + path + ": " + stackTrace(e));

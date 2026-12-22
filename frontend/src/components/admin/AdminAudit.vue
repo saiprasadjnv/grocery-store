@@ -12,6 +12,8 @@ const ACTION_LABEL = {
   PRODUCT_CREATED: 'Product added',
   PRODUCT_UPDATED: 'Product changed',
   STOCK_ADJUSTED: 'Stock adjusted',
+  PICTURE_ADDED: 'Picture added',
+  PICTURES_CHANGED: 'Pictures changed',
   PIN_SAVED: 'Delivery area saved',
   PIN_REMOVED: 'Delivery area removed',
   ORDER_STATUS: 'Order status changed',
