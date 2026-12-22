@@ -26,6 +26,16 @@ export class Database extends Construct {
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
+    // "My orders": finds a signed-in customer's orders without reading everyone's. Only orders
+    // that have an accountId appear in it, so guest orders cost nothing here. The sort key is
+    // the order ID, which starts with the time, so the newest come first when read in reverse.
+    this.table.addGlobalSecondaryIndex({
+      indexName: 'byAccount',
+      partitionKey: { name: 'accountId', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.ALL,
+    });
+
     // Sample products and delivery areas, written once when the table is first created.
     new cr.AwsCustomResource(this, 'Seed', {
       onCreate: {

@@ -32,11 +32,7 @@ public final class StaticSite {
             Map.entry("ico", "image/x-icon"),
             Map.entry("woff2", "font/woff2"));
     private static final Set<String> COMPRESSIBLE = Set.of("html", "js", "css", "json", "webmanifest", "txt", "svg");
-    private static final Map<String, String> SECURITY_HEADERS = Map.of(
-            "Strict-Transport-Security", "max-age=31536000",
-            "X-Content-Type-Options", "nosniff",
-            "X-Frame-Options", "DENY",
-            "Referrer-Policy", "strict-origin-when-cross-origin");
+    private static final String ADMIN_PAGE = "/admin/index.html";
 
     /** A file ready to send: base64 because that is how binary bodies travel through API Gateway. */
     private record Asset(String contentType, String plain, String gzipped) {}
@@ -44,17 +40,34 @@ public final class StaticSite {
     public record Reply(int status, Map<String, String> headers, String body, boolean base64) {}
 
     private final Map<String, Asset> cache = new ConcurrentHashMap<>();
+    private final Map<String, String> securityHeaders;
     private final Asset config;
 
-    /** The browser app reads these two settings from /config.json to sign admins in. */
-    public StaticSite(String region, String userPoolClientId) {
-        String json = "{\"region\":\"" + nullToEmpty(region) + "\",\"userPoolClientId\":\"" + nullToEmpty(userPoolClientId) + "\"}";
+    /**
+     * The browser reads /config.json to learn where to sign people in: the Region, and the Cognito
+     * app client for admins and the one for customers. None of these are secrets.
+     */
+    public StaticSite(String region, String adminClientId, String customerClientId) {
+        String json = "{\"region\":\"" + safe(region) + "\",\"adminClientId\":\"" + safe(adminClientId)
+                + "\",\"customerClientId\":\"" + safe(customerClientId) + "\"}";
         this.config = asset("json", json.getBytes(StandardCharsets.UTF_8));
+        this.securityHeaders = Map.of(
+                "Strict-Transport-Security", "max-age=31536000",
+                "X-Content-Type-Options", "nosniff",
+                "X-Frame-Options", "DENY",
+                "Referrer-Policy", "strict-origin-when-cross-origin",
+                // Only this site's own scripts may run, and the pages may only talk to this site and
+                // to Cognito. Sign-in tokens live in the browser, so this limits what an injected
+                // script could do with them.
+                "Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                        + "img-src 'self' data: https:; connect-src 'self' https://cognito-idp." + safe(region) + ".amazonaws.com; "
+                        + "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
     }
 
-    /** Loads the page during start-up so the first visitor doesn't wait for it. */
+    /** Loads the pages during start-up so the first visitor doesn't wait for them. */
     public void prime() {
         find("/index.html");
+        find(ADMIN_PAGE);
     }
 
     public Reply serve(String method, String rawPath, boolean acceptsGzip) {
@@ -64,7 +77,9 @@ public final class StaticSite {
 
         Asset asset = find(path);
         if (asset == null && !isFileName(path)) {
-            path = "/index.html"; // any other address opens the app, which shows the right page itself
+            // Any other address opens an app, which shows the right page itself: the admin app
+            // for /admin, the shop for everything else.
+            path = path.equals("/admin") || path.startsWith("/admin/") ? ADMIN_PAGE : "/index.html";
             asset = find(path);
         }
         if (asset == null) return text(404, "Not found");
@@ -108,9 +123,9 @@ public final class StaticSite {
         return out.toByteArray();
     }
 
-    private static Reply reply(Asset asset, String cacheControl, boolean acceptsGzip) {
+    private Reply reply(Asset asset, String cacheControl, boolean acceptsGzip) {
         boolean compressed = acceptsGzip && asset.gzipped() != null;
-        Map<String, String> headers = new LinkedHashMap<>(SECURITY_HEADERS);
+        Map<String, String> headers = new LinkedHashMap<>(securityHeaders);
         headers.put("Content-Type", asset.contentType());
         headers.put("Cache-Control", cacheControl);
         headers.put("Vary", "Accept-Encoding");
@@ -118,14 +133,14 @@ public final class StaticSite {
         return new Reply(200, headers, compressed ? asset.gzipped() : asset.plain(), true);
     }
 
-    private static Reply text(int status, String message) {
-        Map<String, String> headers = new LinkedHashMap<>(SECURITY_HEADERS);
+    private Reply text(int status, String message) {
+        Map<String, String> headers = new LinkedHashMap<>(securityHeaders);
         headers.put("Content-Type", "text/plain; charset=utf-8");
         headers.put("Cache-Control", "no-store");
         return new Reply(status, headers, message, false);
     }
 
-    private static String nullToEmpty(String value) {
+    private static String safe(String value) {
         return value == null ? "" : value.replaceAll("[^A-Za-z0-9_-]", "");
     }
 }

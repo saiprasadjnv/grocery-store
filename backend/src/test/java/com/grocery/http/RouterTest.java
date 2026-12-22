@@ -9,6 +9,7 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
+import com.grocery.domain.Account;
 import com.grocery.error.ApiException;
 
 class RouterTest {
@@ -17,39 +18,58 @@ class RouterTest {
             .open("POST", "/orders", r -> new Created("order"))
             .open("POST", "/orders/lookup", r -> "lookup")
             .open("POST", "/orders/{id}/issues", r -> "issue for " + r.param("id"))
+            .customer("GET", "/account/orders", r -> "orders of " + r.customer().email())
             .admin("GET", "/admin/orders", r -> "orders for " + r.admin())
             .admin("PATCH", "/admin/orders/{id}/status", r -> r.param("id") + " by " + r.admin());
 
+    private static final Caller SHOPPER = Caller.customer(new Account("account-1", "asha@example.com"));
+
     private static Request request(String method, String path, String admin) {
+        return request(method, path, admin == null ? Caller.ANONYMOUS : Caller.admin(admin));
+    }
+
+    private static Request request(String method, String path, Caller caller) {
         List<String> segments = Arrays.stream(path.split("/")).filter(s -> !s.isEmpty()).toList();
-        return new Request(method, segments, Map.of(), null, admin);
+        return new Request(method, segments, Map.of(), null, caller);
     }
 
     @Test
     void matchesLiteralPathsAndPlaceholders() {
-        assertEquals(new Router.Result(200, "catalog"), router.dispatch(request("GET", "/products", null)));
-        assertEquals("lookup", router.dispatch(request("POST", "/orders/lookup", null)).body());
-        assertEquals("issue for GR-1", router.dispatch(request("POST", "/orders/GR-1/issues", null)).body());
+        assertEquals(new Router.Result(200, "catalog"), router.dispatch(request("GET", "/products", (String) null)));
+        assertEquals("lookup", router.dispatch(request("POST", "/orders/lookup", (String) null)).body());
+        assertEquals("issue for GR-1", router.dispatch(request("POST", "/orders/GR-1/issues", (String) null)).body());
     }
 
     @Test
     void createdAnswers201() {
-        assertEquals(new Router.Result(201, "order"), router.dispatch(request("POST", "/orders", null)));
+        assertEquals(new Router.Result(201, "order"), router.dispatch(request("POST", "/orders", (String) null)));
     }
 
     @Test
     void unknownPathIs404AndWrongMethodIs405() {
-        assertEquals(404, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/nothing", null))).status);
-        assertEquals(404, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/products/extra", null))).status);
-        assertEquals(405, assertThrows(ApiException.class, () -> router.dispatch(request("DELETE", "/products", null))).status);
+        assertEquals(404, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/nothing", (String) null))).status);
+        assertEquals(404, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/products/extra", (String) null))).status);
+        assertEquals(405, assertThrows(ApiException.class, () -> router.dispatch(request("DELETE", "/products", (String) null))).status);
     }
 
     @Test
     void adminRoutesNeedASignedInAdmin() {
-        assertEquals(401, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/admin/orders", null))).status);
+        assertEquals(401, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/admin/orders", (String) null))).status);
         assertEquals("orders for owner@example.com", router.dispatch(request("GET", "/admin/orders", "owner@example.com")).body());
         assertEquals("GR-9 by owner@example.com",
                 router.dispatch(request("PATCH", "/admin/orders/GR-9/status", "owner@example.com")).body());
+    }
+
+    @Test
+    void customerRoutesNeedASignedInCustomer() {
+        assertEquals(401, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/account/orders", (String) null))).status);
+        assertEquals("orders of asha@example.com", router.dispatch(request("GET", "/account/orders", SHOPPER)).body());
+    }
+
+    @Test
+    void aCustomerIsNotAnAdminAndAnAdminIsNotACustomer() {
+        assertEquals(401, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/admin/orders", SHOPPER))).status);
+        assertEquals(401, assertThrows(ApiException.class, () -> router.dispatch(request("GET", "/account/orders", "owner@example.com"))).status);
     }
 
     @Test

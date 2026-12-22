@@ -59,6 +59,6 @@ class ValidateTest {
         String earlier = Ids.newOrderId(1_800_000_000L);
         String later = Ids.newOrderId(1_800_000_001L);
         assertTrue(earlier.compareTo(later) < 0);
-        assertTrue(earlier.matches("GR-[0-9A-Z]{6}-[2-9A-HJ-NP-Z]{4}"), earlier);
+        assertTrue(earlier.matches("GR-[0-9A-Z]{6}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}"), earlier);
     }
 }

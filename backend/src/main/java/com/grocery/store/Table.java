@@ -42,14 +42,29 @@ public class Table {
         return response.hasItem() && !response.item().isEmpty() ? Items.read(response.item(), type) : null;
     }
 
+    /** Every record of one kind, in ID order (or reversed). */
     public <T> List<T> list(String pk, Class<T> type, boolean newestFirst, int max) {
+        return query(null, "pk", pk, type, newestFirst, max);
+    }
+
+    /**
+     * Records found through a secondary index, which groups them by another attribute (for example
+     * orders by the account that placed them). An index lags the table by a moment after a write.
+     */
+    public <T> List<T> listByIndex(String index, String attribute, String value, Class<T> type, boolean newestFirst, int max) {
+        return query(index, attribute, value, type, newestFirst, max);
+    }
+
+    private <T> List<T> query(String index, String attribute, String value, Class<T> type, boolean newestFirst, int max) {
         List<T> out = new ArrayList<>();
         Map<String, AttributeValue> startKey = null;
         do {
             Map<String, AttributeValue> from = startKey;
             QueryResponse page = db.query(b -> b.tableName(name)
-                    .keyConditionExpression("pk = :pk")
-                    .expressionAttributeValues(Map.of(":pk", AttributeValue.fromS(pk)))
+                    .indexName(index)
+                    .keyConditionExpression("#key = :value")
+                    .expressionAttributeNames(Map.of("#key", attribute))
+                    .expressionAttributeValues(Map.of(":value", AttributeValue.fromS(value)))
                     .scanIndexForward(!newestFirst)
                     .limit(max - out.size())
                     .exclusiveStartKey(from));

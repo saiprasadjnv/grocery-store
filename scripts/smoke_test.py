@@ -5,9 +5,11 @@
     scripts/smoke_test.py --profile my-profile --full    also places and fulfils test orders
     scripts/smoke_test.py --outputs infra/outputs.json   read-only checks without calling AWS
 
---full signs in as a temporary admin, creates a test product and delivery area, and walks two
-orders through the whole workflow. Everything it creates is deleted again at the end, including
-the temporary admin. While it runs (about 20 seconds) the test product is visible in the shop.
+--full signs in as a temporary admin and two temporary customers, creates a test product and
+delivery area, and walks a guest order and an account order through the whole workflow.
+Everything it creates is deleted again at the end, including the temporary sign-ins (which are
+created without sending any email). While it runs (about 30 seconds) the test product is visible
+in the shop.
 """
 import argparse
 import json
@@ -17,12 +19,14 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
 
 TEST_PIN = "999999"  # not a real PIN code
 TEST_PHONE = "9000000001"
+ORDER_ID = re.compile(r"GR-[0-9A-Z]{6,7}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}")
 failures = 0
 
 
@@ -85,6 +89,31 @@ class Site:
         return status, raw, response_headers
 
 
+def cognito(region, action, payload):
+    """Calls Cognito the way the website does: plain HTTPS, no AWS credentials. Returns (status, body)."""
+    request = urllib.request.Request(f"https://cognito-idp.{region}.amazonaws.com/", data=json.dumps(payload).encode(), method="POST")
+    request.add_header("Content-Type", "application/x-amz-json-1.1")
+    request.add_header("X-Amz-Target", f"AWSCognitoIdentityProviderService.{action}")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def temporary_sign_in(aws, pool, client, label):
+    """Creates a throwaway user without sending any email and signs in. Returns (email, token)."""
+    email = f"smoke-test-{label}-{secrets.token_hex(4)}@example.com"
+    password = "Aa1" + secrets.token_urlsafe(18)
+    aws.run("cognito-idp", "admin-create-user", payload={
+        "UserPoolId": pool, "Username": email, "MessageAction": "SUPPRESS",
+        "UserAttributes": [{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}]})
+    aws.run("cognito-idp", "admin-set-user-password", payload={"UserPoolId": pool, "Username": email, "Password": password, "Permanent": True})
+    auth = aws.run("cognito-idp", "initiate-auth", payload={
+        "AuthFlow": "USER_PASSWORD_AUTH", "ClientId": client, "AuthParameters": {"USERNAME": email, "PASSWORD": password}})
+    return email, auth["AuthenticationResult"]["IdToken"]
+
+
 def read_only_checks(site, outputs):
     print("Website")
     status, page, headers = site.call("GET", "/")
@@ -92,6 +121,9 @@ def read_only_checks(site, outputs):
     check("home page loads", status == 200 and '<div id="app">' in page, status)
     check("home page is re-checked on every visit", headers.get("Cache-Control") == "no-cache", headers.get("Cache-Control"))
     check("security headers are sent", headers.get("X-Content-Type-Options") == "nosniff" and headers.get("Strict-Transport-Security"))
+    policy = headers.get("Content-Security-Policy") or ""
+    check("pages may only run the site's own scripts", "script-src 'self';" in policy and "frame-ancestors 'none'" in policy, policy)
+    check("shop page does not mention the admin page", "admin" not in page.lower())
     script = re.search(r'/assets/[^"]+\.js', page)
     if check("page references its script", bool(script)):
         status, _, headers = site.call("GET", script.group(0), headers={"Accept-Encoding": "gzip"})
@@ -99,9 +131,26 @@ def read_only_checks(site, outputs):
         check("script is compressed", headers.get("Content-Encoding") == "gzip", headers.get("Content-Encoding"))
         check("script may be cached for a year", "immutable" in headers.get("Cache-Control", ""), headers.get("Cache-Control"))
     status, config, _ = site.call("GET", "/config.json")
-    check("sign-in settings match the stack", status == 200 and config.get("userPoolClientId") == outputs["UserPoolClientId"], config)
+    check("sign-in settings match the stack", status == 200 and config.get("adminClientId") == outputs["UserPoolClientId"]
+          and config.get("customerClientId") == outputs["CustomerUserPoolClientId"], config)
     check("missing file is 404", site.call("GET", "/assets/nope.js")[0] == 404)
     check("unknown page opens the app", site.call("GET", "/some/page")[0] == 200)
+
+    print("Admin page")
+    for path in ("/admin", "/admin/"):
+        status, admin_page, headers = site.call("GET", path)
+        admin_page = admin_page.decode() if isinstance(admin_page, bytes) else ""
+        check(f"{path} opens the admin page, not the shop", status == 200 and "Fresh Basket · Admin" in admin_page and "/assets/admin-" in admin_page, status)
+    check("admin page asks search engines not to list it", "noindex" in admin_page)
+    check("admin page is re-checked on every visit", headers.get("Cache-Control") == "no-cache", headers.get("Cache-Control"))
+
+    print("Sign-in")
+    region = config.get("region")
+    weak = {"Username": "nobody@example.com", "Password": "abcdefg"}  # refused either way, so no account is created
+    status, body = cognito(region, "SignUp", {"ClientId": config.get("customerClientId"), **weak})
+    check("customers can create accounts, but not with a weak password", status == 400 and "InvalidPasswordException" in body.get("__type", ""), (status, body))
+    status, body = cognito(region, "SignUp", {"ClientId": config.get("adminClientId"), **weak})
+    check("nobody can sign themselves up as an admin", status == 400 and "NotAuthorizedException" in body.get("__type", ""), (status, body))
 
     print("Public API")
     status, body, _ = site.call("GET", "/api/health")
@@ -118,27 +167,32 @@ def read_only_checks(site, outputs):
     check("empty cart is rejected", site.call("POST", "/api/checkout/quote", {"pin": "560001", "items": []})[0] == 400)
     check("malformed body is rejected", site.call("POST", "/api/checkout/quote", {"pin": "560001", "items": [{"productId": "x", "qty": "2"}]})[0] == 400)
 
-    print("Admin API is locked")
+    check("tracking needs a real order ID", site.call("POST", "/api/orders/lookup", {"orderId": "GR-AAAAAA-BBBB-CCCC"})[0] == 404)
+    check("tracking refuses anything that is not an order ID", site.call("POST", "/api/orders/lookup", {"orderId": "PRODUCT"})[0] == 404)
+
+    print("Admin and account APIs are locked")
     check("no token is 401", site.call("GET", "/api/admin/orders")[0] == 401)
     check("made-up token is 401", site.call("GET", "/api/admin/orders", token="not.a.token")[0] == 401)
     check("admin writes need a token", site.call("PUT", f"/api/admin/pins/{TEST_PIN}", {"deliveryFee": 0, "eta": "x"})[0] == 401)
+    check("stock changes need a token", site.call("POST", "/api/admin/products/p-milk/stock", {"change": 5})[0] == 401)
+    check("my orders needs a sign-in", site.call("GET", "/api/account/orders")[0] == 401)
+    check("my orders refuses a made-up token", site.call("GET", "/api/account/orders", token="not.a.token")[0] == 401)
 
 
 def full_checks(site, aws, outputs):
     pool, client, table = outputs["UserPoolId"], outputs["UserPoolClientId"], outputs["TableName"]
-    email = f"smoke-test-{secrets.token_hex(4)}@example.com"
-    password = "Aa1" + secrets.token_urlsafe(18)
-    created = {"orders": [], "keys": [], "product": None}
+    customer_pool, customer_client = outputs["CustomerUserPoolId"], outputs["CustomerUserPoolClientId"]
+    created = {"orders": [], "keys": [], "product": None, "users": []}
+    email = None
 
-    print("Temporary admin")
-    aws.run("cognito-idp", "admin-create-user", payload={
-        "UserPoolId": pool, "Username": email, "MessageAction": "SUPPRESS",
-        "UserAttributes": [{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}]})
     try:
-        aws.run("cognito-idp", "admin-set-user-password", payload={"UserPoolId": pool, "Username": email, "Password": password, "Permanent": True})
-        auth = aws.run("cognito-idp", "initiate-auth", payload={
-            "AuthFlow": "USER_PASSWORD_AUTH", "ClientId": client, "AuthParameters": {"USERNAME": email, "PASSWORD": password}})
-        token = auth["AuthenticationResult"]["IdToken"]
+        print("Temporary sign-ins")
+        email, token = temporary_sign_in(aws, pool, client, "admin")
+        created["users"].append((pool, email))
+        shopper_email, shopper_token = temporary_sign_in(aws, customer_pool, customer_client, "shopper")
+        created["users"].append((customer_pool, shopper_email))
+        other_email, other_token = temporary_sign_in(aws, customer_pool, customer_client, "other")
+        created["users"].append((customer_pool, other_email))
 
         def admin(method, path, body=None):
             status, data, _ = site.call(method, f"/api/admin{path}", body, token=token)
@@ -148,7 +202,14 @@ def full_checks(site, aws, outputs):
             status, data, _ = site.call(method, f"/api{path}", body)
             return status, data
 
+        def account(method, path, body=None, who=shopper_token):
+            status, data, _ = site.call(method, f"/api/account{path}", body, token=who)
+            return status, data
+
         check("signed-in admin can list orders", admin("GET", "/orders")[0] == 200)
+        check("signed-in customer can list their orders", account("GET", "/orders") == (200, {"items": []}))
+        check("a customer's sign-in is refused by the admin API", site.call("GET", "/api/admin/orders", token=shopper_token)[0] == 401)
+        check("an admin's sign-in is refused by the account API", account("GET", "/orders", who=token)[0] == 401)
 
         print("Catalog and delivery areas")
         status, area = admin("PUT", f"/pins/{TEST_PIN}", {"deliveryFee": 2500, "eta": "Smoke test window", "active": True})
@@ -161,7 +222,10 @@ def full_checks(site, aws, outputs):
         check("missing name is rejected", admin("POST", "/products", {**details, "title": ""})[0] == 400)
         check("product shows in the shop", any(p["id"] == pid for p in public("GET", "/products")[1]["items"]))
 
-        print("Checkout")
+        def stock():
+            return next(p["stock"] for p in admin("GET", "/products")[1]["items"] if p["id"] == pid)
+
+        print("Checkout as a guest")
         cart = [{"productId": pid, "qty": 2}]
         status, quote = public("POST", "/checkout/quote", {"pin": TEST_PIN, "items": cart})
         check("quote adds items and delivery", status == 200 and quote["ok"] and (quote["subtotal"], quote["deliveryFee"], quote["total"]) == (2500, 2500, 5000), quote)
@@ -171,34 +235,37 @@ def full_checks(site, aws, outputs):
         check("short stock is reported with what is left", status == 200 and not quote["ok"] and quote["problems"][0]["available"] == 3, quote)
 
         customer = {"name": "Smoke Test", "phone": TEST_PHONE, "address": "1 Test Street, Testville", "pin": TEST_PIN}
-        key = str(uuid.uuid4())
-        created["keys"].append(key)
-        order_body = {"idempotencyKey": key, "paymentMethod": "COD", "customer": customer, "items": cart}
-        status, order = public("POST", "/orders", order_body)
-        check("order is placed", status == 201 and order["status"] == "PLACED" and order["total"] == 5000 and order["paymentStatus"] == "PENDING", (status, order))
+
+        def order_body(**changes):
+            key = str(uuid.uuid4())
+            created["keys"].append(key)
+            return {"idempotencyKey": key, "paymentMethod": "COD", "customer": customer, "items": cart, **changes}
+
+        first = order_body()
+        status, order = public("POST", "/orders", first)
+        check("guest order is placed without signing in", status == 201 and order["status"] == "PLACED" and order["total"] == 5000 and order["paymentStatus"] == "PENDING", (status, order))
         oid = order["id"]
         created["orders"].append(oid)
-        status, again = public("POST", "/orders", order_body)
+        check("order ID is long and random", bool(ORDER_ID.fullmatch(oid)), oid)
+        status, again = public("POST", "/orders", first)
         check("same request twice gives the same order", status == 200 and again["id"] == oid, (status, again.get("id")))
-
-        def stock():
-            return next(p["stock"] for p in admin("GET", "/products")[1]["items"] if p["id"] == pid)
-
         check("stock went down once, not twice", stock() == 1, stock())
-        key2 = str(uuid.uuid4())
-        created["keys"].append(key2)
-        status, refused = public("POST", "/orders", {**order_body, "idempotencyKey": key2})
+        status, refused = public("POST", "/orders", order_body())
         check("cannot order more than is left", status == 409 and refused.get("problems"), (status, refused))
         check("stock unchanged after refusal", stock() == 1, stock())
-        check("only cash on delivery", public("POST", "/orders", {**order_body, "idempotencyKey": str(uuid.uuid4()), "paymentMethod": "CARD"})[0] == 400)
-        check("unserved PIN code cannot order", public("POST", "/orders", {**order_body, "idempotencyKey": str(uuid.uuid4()), "customer": {**customer, "pin": "111111"}})[0] == 422)
-        check("bad phone number is rejected", public("POST", "/orders", {**order_body, "idempotencyKey": str(uuid.uuid4()), "customer": {**customer, "phone": "12345"}})[0] == 400)
+        check("only cash on delivery for now", public("POST", "/orders", order_body(paymentMethod="ONLINE"))[0] == 400)
+        check("unserved PIN code cannot order", public("POST", "/orders", order_body(customer={**customer, "pin": "111111"}))[0] == 422)
+        check("bad phone number is rejected", public("POST", "/orders", order_body(customer={**customer, "phone": "12345"}))[0] == 400)
 
-        print("Tracking")
-        status, seen = public("POST", "/orders/lookup", {"orderId": oid, "phone": TEST_PHONE})
-        check("customer finds the order", status == 200 and seen["id"] == oid, status)
-        check("lower-case order ID works", public("POST", "/orders/lookup", {"orderId": oid.lower(), "phone": TEST_PHONE})[0] == 200)
-        check("wrong phone number finds nothing", public("POST", "/orders/lookup", {"orderId": oid, "phone": "9000000002"})[0] == 404)
+        print("Guest tracking by order ID")
+        status, seen = public("POST", "/orders/lookup", {"orderId": oid})
+        check("the order ID alone finds the order", status == 200 and seen["id"] == oid and seen["total"] == 5000, status)
+        check("personal details are masked", seen["customer"] == {"name": "Smoke", "phone": "••••••" + TEST_PHONE[-4:], "pin": TEST_PIN}, seen["customer"])
+        check("the address is never shown", "Test Street" not in json.dumps(seen, ensure_ascii=False))
+        check("lower-case order ID works", public("POST", "/orders/lookup", {"orderId": f"  {oid.lower()} "})[0] == 200)
+        near_miss = oid[:-1] + ("2" if oid[-1] != "2" else "3")
+        check("an ID that is one character off finds nothing", public("POST", "/orders/lookup", {"orderId": near_miss})[0] == 404)
+        check("a guest order is not in anyone's account", account("GET", f"/orders/{oid}")[0] == 404)
 
         print("Fulfilment")
         check("cannot skip a step", admin("PATCH", f"/orders/{oid}/status", {"status": "PACKED"})[0] == 409)
@@ -206,62 +273,108 @@ def full_checks(site, aws, outputs):
         check("pack", admin("PATCH", f"/orders/{oid}/status", {"status": "PACKED"})[0] == 200)
         check("dispatch needs courier details", admin("PATCH", f"/orders/{oid}/status", {"status": "DISPATCHED"})[0] == 400)
         status, order = admin("PATCH", f"/orders/{oid}/status", {"status": "DISPATCHED", "courier": "Test Courier", "trackingRef": "TC-1"})
-        check("dispatch records the courier", status == 200 and order["trackingRef"] == "TC-1", (status, order))
+        check("dispatch records the courier and tracking number", status == 200 and order["trackingRef"] == "TC-1", (status, order))
+        seen = public("POST", "/orders/lookup", {"orderId": oid})[1]
+        check("customer sees the tracking number", (seen.get("courier"), seen.get("trackingRef")) == ("Test Courier", "TC-1"), seen)
         status, order = admin("PATCH", f"/orders/{oid}/status", {"status": "DELIVERED"})
         check("deliver marks cash collected", status == 200 and order["paymentStatus"] == "PAID", (status, order))
         check("delivered order cannot be cancelled", admin("PATCH", f"/orders/{oid}/status", {"status": "CANCELLED"})[0] == 409)
-        seen = public("POST", "/orders/lookup", {"orderId": oid, "phone": TEST_PHONE})[1]
+        seen = public("POST", "/orders/lookup", {"orderId": oid})[1]
         check("customer sees the timeline", [h.get("status") for h in seen["history"]] == ["PLACED", "ACCEPTED", "PACKED", "DISPATCHED", "DELIVERED"], seen["history"])
         check("customer never sees staff emails", email not in json.dumps(seen))
 
         print("Refund and replacement")
+        check("a guest needs the order's phone number to report a problem", public("POST", f"/orders/{oid}/issues", {"reason": "DAMAGED"})[0] == 400)
         check("wrong phone cannot report a problem", public("POST", f"/orders/{oid}/issues", {"phone": "9000000002", "reason": "DAMAGED"})[0] == 404)
         check("change of mind is not a reason", public("POST", f"/orders/{oid}/issues", {"phone": TEST_PHONE, "reason": "CHANGED_MIND"})[0] == 400)
         status, seen = public("POST", f"/orders/{oid}/issues", {"phone": TEST_PHONE, "reason": "DAMAGED", "note": "smoke test"})
-        check("customer reports a problem", status == 200 and seen["issue"]["status"] == "OPEN", (status, seen))
+        check("guest reports a problem", status == 200 and seen["issue"]["status"] == "OPEN" and "address" not in seen["customer"], (status, seen))
         check("only one problem per order", public("POST", f"/orders/{oid}/issues", {"phone": TEST_PHONE, "reason": "EXPIRED"})[0] == 409)
         status, order = admin("PATCH", f"/orders/{oid}/issue", {"decision": "REFUND", "note": "Refunded", "refundRef": "R-1"})
         check("admin resolves it", status == 200 and order["issue"]["status"] == "RESOLVED" and order["issue"]["resolvedBy"] == email, (status, order))
         check("cannot resolve twice", admin("PATCH", f"/orders/{oid}/issue", {"decision": "REJECTED"})[0] == 409)
-        seen = public("POST", "/orders/lookup", {"orderId": oid, "phone": TEST_PHONE})[1]
+        seen = public("POST", "/orders/lookup", {"orderId": oid})[1]
         check("customer sees the outcome", seen["issue"]["decision"] == "REFUND" and "resolvedBy" not in seen["issue"], seen["issue"])
 
-        print("Cancellation")
-        key3 = str(uuid.uuid4())
-        created["keys"].append(key3)
-        status, second = public("POST", "/orders", {**order_body, "idempotencyKey": key3, "items": [{"productId": pid, "qty": 1}]})
-        check("last unit can be ordered", status == 201, (status, second))
-        created["orders"].append(second["id"])
+        print("Inventory")
+        status, product = admin("POST", f"/products/{pid}/stock", {"change": 4, "reason": "Delivery received"})
+        check("admin adds stock", status == 200 and product["stock"] == 5, (status, product))
+        status, product = admin("POST", f"/products/{pid}/stock", {"change": -1, "reason": "Damaged"})
+        check("admin takes stock off", status == 200 and product["stock"] == 4, (status, product))
+        status, refused = admin("POST", f"/products/{pid}/stock", {"change": -10})
+        check("stock cannot go below zero", status == 409 and "Stock is 4 now" in refused.get("message", ""), (status, refused))
+        check("a change of zero is rejected", admin("POST", f"/products/{pid}/stock", {"change": 0})[0] == 400)
+        check("a fractional change is rejected", admin("POST", f"/products/{pid}/stock", {"change": 1.5})[0] == 400)
+        check("unknown product is 404", admin("POST", "/products/p-nope/stock", {"change": 1})[0] == 404)
+        check("a customer cannot change stock", site.call("POST", f"/api/admin/products/{pid}/stock", {"change": 100}, token=shopper_token)[0] == 401)
+        check("stock is exactly what the admin set", stock() == 4, stock())
+        check("the shop shows the new stock", next(p["stock"] for p in public("GET", "/products")[1]["items"] if p["id"] == pid) == 4)
+
+        print("Ordering with an account")
+        mine = order_body(items=[{"productId": pid, "qty": 4}])
+        status, second = account("POST", "/orders", mine)
+        check("signed-in customer places an order", status == 201 and second["status"] == "PLACED", (status, second))
+        sid = second["id"]
+        created["orders"].append(sid)
+        check("the answer carries no account details", "accountId" not in second and "accountEmail" not in second, second)
         check("shop shows it sold out", next(p["stock"] for p in public("GET", "/products")[1]["items"] if p["id"] == pid) == 0)
-        status, cancelled = admin("PATCH", f"/orders/{second['id']}/status", {"status": "CANCELLED", "note": "smoke test"})
+        listed = []
+        for _ in range(10):  # the "my orders" index catches up a moment after the order is saved
+            listed = account("GET", "/orders")[1]["items"]
+            if listed:
+                break
+            time.sleep(0.5)
+        check("it is listed under My orders", [o["id"] for o in listed] == [sid], [o["id"] for o in listed])
+        check("My orders has only the customer's own orders, not the guest order", oid not in [o["id"] for o in listed])
+        status, full = account("GET", f"/orders/{sid}")
+        check("the owner sees the order in full", status == 200 and full["customer"] == customer, (status, full))
+        check("another customer cannot open it", account("GET", f"/orders/{sid}", who=other_token)[0] == 404)
+        check("another customer's My orders is empty", account("GET", "/orders", who=other_token)[1] == {"items": []})
+        check("another customer cannot report a problem with it", account("POST", f"/orders/{sid}/issues", {"reason": "DAMAGED"}, who=other_token)[0] == 404)
+        status, tracked = public("POST", "/orders/lookup", {"orderId": sid})
+        check("tracking it by order ID still masks the details", status == 200 and "address" not in tracked["customer"] and shopper_email not in json.dumps(tracked), tracked)
+        in_admin = next(o for o in admin("GET", "/orders")[1]["items"] if o["id"] == sid)
+        check("admin sees which account placed it", in_admin.get("accountEmail") == shopper_email, in_admin.get("accountEmail"))
+        guest_in_admin = next(o for o in admin("GET", "/orders")[1]["items"] if o["id"] == oid)
+        check("admin sees the first order as a guest order", "accountId" not in guest_in_admin)
+        status, reported = account("POST", f"/orders/{sid}/issues", {"reason": "NOT_DELIVERED", "note": "smoke test"})
+        check("the owner reports a problem without a phone number", status == 200 and reported["issue"]["status"] == "OPEN", (status, reported))
+
+        print("Cancellation")
+        status, cancelled = admin("PATCH", f"/orders/{sid}/status", {"status": "CANCELLED", "note": "smoke test"})
         check("admin cancels the order", status == 200 and cancelled["status"] == "CANCELLED" and cancelled["paymentStatus"] == "VOID", (status, cancelled))
-        check("stock is put back", stock() == 1, stock())
+        check("stock is put back", stock() == 4, stock())
+        check("the customer sees it cancelled", account("GET", f"/orders/{sid}")[1]["status"] == "CANCELLED")
 
         print("Admin housekeeping")
         status, hidden = admin("PUT", f"/products/{pid}", {**details, "stock": 7, "active": False})
         check("admin edits and hides a product", status == 200 and hidden["stock"] == 7 and not hidden["active"], (status, hidden))
         check("hidden product leaves the shop", all(p["id"] != pid for p in public("GET", "/products")[1]["items"]))
-        check("hidden product cannot be ordered", public("POST", "/orders", {**order_body, "idempotencyKey": str(uuid.uuid4())})[0] == 409)
+        check("hidden product cannot be ordered", public("POST", "/orders", order_body())[0] == 409)
         status, log = admin("GET", "/audit")
-        mine = [e for e in log["items"] if e["actor"] == email]
-        # 1 area + 1 product + 4 status steps + 1 resolution + 1 cancellation + 1 product edit
-        check("every admin change is in the activity log", len(mine) == 9, len(mine))
-        check("log records stock adjustments", any("stock 1 → 7" in e["detail"] for e in mine), [e["detail"] for e in mine])
+        entries = [e for e in log["items"] if e["actor"] == email]
+        # 1 area + 1 product + 4 status steps + 1 resolution + 2 stock adjustments + 1 cancellation + 1 product edit
+        check("every admin change is in the activity log", len(entries) == 11, len(entries))
+        adjustments = sorted(e["detail"] for e in entries if e["action"] == "STOCK_ADJUSTED")
+        check("log records stock adjustments with their reason", adjustments == ["Smoke test item: stock +4 (Delivery received)", "Smoke test item: stock -1 (Damaged)"], adjustments)
+        check("log records stock set by editing a product", any("stock 4 → 7" in e["detail"] for e in entries), [e["detail"] for e in entries])
         check("admin removes the delivery area", admin("DELETE", f"/pins/{TEST_PIN}")[0] == 200)
         check("removed area is no longer served", not public("GET", f"/serviceability/{TEST_PIN}")[1]["serviceable"])
     finally:
         print("Cleaning up test records")
-        aws.run("cognito-idp", "admin-delete-user", "--user-pool-id", pool, "--username", email)
+        for user_pool, username in created["users"]:
+            aws.run("cognito-idp", "admin-delete-user", "--user-pool-id", user_pool, "--username", username)
         keys = [("PIN", TEST_PIN)] + [("ORDER", o) for o in created["orders"]] + [("IDEMP", k) for k in created["keys"]]
         if created["product"]:
             keys.append(("PRODUCT", created["product"]))
-        entries = aws.run("dynamodb", "query", payload={
-            "TableName": table, "KeyConditionExpression": "pk = :kind", "FilterExpression": "actor = :actor",
-            "ExpressionAttributeValues": {":kind": {"S": "AUDIT"}, ":actor": {"S": email}}, "ProjectionExpression": "sk"})
-        keys += [("AUDIT", item["sk"]["S"]) for item in entries["Items"]]
+        if email:
+            entries = aws.run("dynamodb", "query", payload={
+                "TableName": table, "KeyConditionExpression": "pk = :kind", "FilterExpression": "actor = :actor",
+                "ExpressionAttributeValues": {":kind": {"S": "AUDIT"}, ":actor": {"S": email}}, "ProjectionExpression": "sk"})
+            keys += [("AUDIT", item["sk"]["S"]) for item in entries["Items"]]
         for pk, sk in keys:
             aws.run("dynamodb", "delete-item", payload={"TableName": table, "Key": {"pk": {"S": pk}, "sk": {"S": sk}}})
-        print(f"  removed the temporary admin and {len(keys)} test records")
+        print(f"  removed {len(created['users'])} temporary sign-ins and {len(keys)} test records")
 
 
 def main():

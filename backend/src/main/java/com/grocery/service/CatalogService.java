@@ -10,6 +10,7 @@ import java.util.stream.Stream;
 
 import com.grocery.domain.Ids;
 import com.grocery.domain.Inputs.ProductDetails;
+import com.grocery.domain.Inputs.StockChange;
 import com.grocery.domain.Product;
 import com.grocery.domain.Validate;
 import com.grocery.error.ApiException;
@@ -88,6 +89,33 @@ public class CatalogService {
             throw new ApiException(409, "Stock changed while you were editing, probably because an order came in. Reload and try again.");
         }
         return product;
+    }
+
+    /**
+     * Adds to or takes from a product's stock: a delivery arrived, items were damaged, a recount.
+     * The change is applied to whatever the stock is at that moment, so it is safe while orders
+     * are coming in, unlike editing the product, which sets an absolute number.
+     */
+    public Product adjustStock(String id, StockChange in, String actor) {
+        Product product = table.get(KIND, id, Product.class);
+        if (product == null) throw new ApiException(404, "Product not found.");
+        long change = Validate.whole(in.change(), "change", -1_000_000, 1_000_000);
+        if (change == 0) throw new ApiException(400, "'change' must not be zero.");
+        String reason = Validate.optionalText(in.reason(), "reason", 100);
+
+        String detail = product.title() + ": stock " + (change > 0 ? "+" : "") + change + (reason.isEmpty() ? "" : " (" + reason + ")");
+        try {
+            table.write(List.of(
+                    table.update(KIND, id, "SET stock = stock + :change, updatedAt = :now",
+                            "attribute_exists(pk) AND stock >= :needed AND stock <= :room", null,
+                            Map.of(":change", change, ":now", Ids.now(), ":needed", Math.max(0, -change), ":room", 1_000_000 - Math.max(0, change))),
+                    audit.entry(actor, "STOCK_ADJUSTED", id, detail)));
+        } catch (TransactionCanceledException e) {
+            Product now = table.get(KIND, id, Product.class);
+            throw new ApiException(409, now == null ? "This product no longer exists."
+                    : "Stock is " + now.stock() + " now, so it can't be changed by " + change + ".");
+        }
+        return table.get(KIND, id, Product.class);
     }
 
     /** A write that takes stock for an order. It fails if the product is hidden or there isn't enough left. */

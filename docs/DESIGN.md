@@ -12,7 +12,7 @@ and simplicity, with a first version small enough to run and operate by one pers
 | Always-on hosting (WordPress, PHP, MySQL) | Serverless: AWS Lambda, API Gateway, DynamoDB | Nothing runs when nobody is shopping, so an idle shop costs nothing. No servers, plugins or databases to patch. |
 | Separate `Product` and `Inventory` records, with stock reserved at checkout and released on expiry | Stock is a field on the product, taken at the moment the order is saved | With cash on delivery there is no "waiting for payment" window, so there is nothing to reserve or expire. Taking stock and saving the order happen in one all-or-nothing write. |
 | `Shipment` and `SupportCase` as their own records | Courier, tracking reference and the customer's complaint are fields on the order | In phase 1 a courier is booked by hand, one per order, and an order has at most one complaint. Separate records would add joins without adding information. |
-| Customer accounts and login | Guest checkout. A customer tracks an order with its order ID and the phone number used | Login by phone needs an SMS provider and DLT registration in India. Guest checkout removes that cost and a step that loses customers. **This drops a P0 item from the plan; see section 7.** |
+| Customer accounts and login | Optional accounts with email and password (Cognito). Guest checkout stays: a guest tracks an order with its order ID | Login by phone needs an SMS provider and DLT registration in India; email needs neither. Keeping guest checkout avoids a step that loses customers. |
 | Hosted payment gateway (UPI, cards, net banking) plus COD | COD only | A gateway needs a merchant account and KYC, which can't be created from code. The design for adding it is in section 6. |
 | Tax class per product | Prices include tax | A small grocery shop sells at MRP. Add tax lines when invoicing needs them. |
 
@@ -22,7 +22,7 @@ and simplicity, with a first version small enough to run and operate by one pers
 flowchart LR
   B["Browser<br/>(Vue app)"] -->|HTTPS| G["API Gateway<br/>HTTP API"]
   B -.->|optional| CF["CloudFront CDN"] -.-> G
-  G -->|"/api/admin/*<br/>token check"| C["Cognito<br/>admin sign-in"]
+  G -->|"/api/admin/*, /api/account/*<br/>token check"| C["Cognito<br/>admins and customers,<br/>two user pools"]
   G --> L["Lambda function<br/>Java 21, SnapStart"]
   L --> D[("DynamoDB<br/>one table")]
 ```
@@ -31,15 +31,22 @@ flowchart LR
   the website, whose built files are packaged inside the function's jar. The website and API
   therefore always deploy together and can't be out of step, and there is one address and no
   cross-site (CORS) configuration.
+- **Two pages.** The shop is served at `/` and the admin screens at `/admin`, each with its own
+  script. The shop neither links to the admin page nor loads its code. This is tidiness, not the
+  protection: what protects admin data is the token check on `/api/admin/*`.
 - **API Gateway (HTTP API)** provides the HTTPS address, rejects `/api/admin/*` calls that lack a
-  valid admin token, and caps the request rate.
-- **Cognito** holds admin accounts. Nobody can sign up; admins are invited by email.
+  valid admin token and `/api/account/*` calls that lack a valid customer token, and caps the
+  request rate.
+- **Cognito** holds accounts in two separate user pools. Anyone can create a **customer** account
+  with an email address, confirmed by an emailed code. Nobody can sign up as an **admin**; admins
+  are invited by email. Because the pools are separate, a token from the open-sign-up pool can
+  never satisfy the admin check, by construction rather than by a rule in code.
 - **DynamoDB** holds all data in one pay-per-request table.
 - **CloudFront** is optional (`-c cdn=true`). It needs no code change: the function already marks
   which files may be cached and for how long, and CloudFront simply obeys.
 
-Everything is defined with CDK in `infra/`, in one stack made of four small constructs
-(`Database`, `AdminAuth`, `Backend`, `Cdn`).
+Everything is defined with CDK in `infra/`, in one stack made of five small constructs
+(`Database`, `CustomerAuth`, `AdminAuth`, `Backend`, `Cdn`).
 
 ### Delivery pipeline
 
@@ -85,12 +92,16 @@ One table. The partition key `pk` is the kind of record and the sort key `sk` is
 | --- | --- | --- |
 | `PRODUCT` | product ID | SKU, name, category, unit, price, stock, visible, emoji or photo link |
 | `PIN` | PIN code | delivery fee, delivery window, active |
-| `ORDER` | order ID | status, customer, lines with prices as charged, totals, payment status, courier, tracking reference, timeline, complaint |
+| `ORDER` | order ID | status, customer, lines with prices as charged, totals, payment status, courier, tracking number, timeline, complaint, and for account orders the account's ID and email |
 | `IDEMP` | idempotency key | the order it produced; deleted automatically after two days |
 | `AUDIT` | timestamp + suffix | who changed what |
 
 - Money is whole **paise** everywhere, so there is no floating-point rounding.
-- Order IDs (`GR-XXXXXX-XXXX`) start with the time, so "newest orders first" is a Query in reverse.
+- Order IDs (`GR-XXXXXX-XXXX-XXXX`) start with the time, so "newest orders first" is a Query in
+  reverse. The last eight characters are random (about 10¹² possibilities for any given second),
+  because for a guest the ID is also the key to the order.
+- **My orders** uses one secondary index, `byAccount` (account ID, then order ID). Only orders
+  that have an account ID appear in it, so guest orders add nothing to it.
 - Putting every record of a kind under one partition key is right for a single shop. If order
   volume ever approaches DynamoDB's per-partition limits (thousands of writes a second), split the
   `ORDER` key by day; nothing else changes.
@@ -106,6 +117,9 @@ One table. The partition key `pk` is the kind of record and the sort key `sk` is
   can't both act on it. Cancelling before dispatch returns stock in the same transaction.
 - **Editing a product** only succeeds if stock is still what the admin saw, so an order arriving
   mid-edit isn't overwritten.
+- **Adjusting stock** adds or subtracts a difference in a single atomic update, refused if it
+  would take stock below zero. It can't lose an order that arrives at the same moment, which is
+  why it is the everyday way to book stock in and out.
 - **Audit entries** are written in the same transaction as the change they describe.
 
 ## 5. API
@@ -117,10 +131,15 @@ All under `/api`. Bodies are JSON.
 | `GET /products?category=&q=` | anyone | Visible products |
 | `GET /serviceability/{pin}` | anyone | Do we deliver there, fee and window |
 | `POST /checkout/quote` | anyone | Server-calculated lines, delivery fee and total for a cart and PIN code |
-| `POST /orders` | anyone | Place a COD order (needs `idempotencyKey`) |
-| `POST /orders/lookup` | anyone | Track an order by order ID and phone number |
-| `POST /orders/{id}/issues` | customer | Report a wrong, damaged, expired, missing or undelivered item |
-| `GET /admin/products`, `POST /admin/products`, `PUT /admin/products/{id}` | admin | Catalog and stock |
+| `POST /orders` | anyone | Place a guest COD order (needs `idempotencyKey`) |
+| `POST /orders/lookup` | anyone | Track an order by its order ID; personal details are masked |
+| `POST /orders/{id}/issues` | guest | Report a wrong, damaged, expired, missing or undelivered item; needs the order's phone number |
+| `POST /account/orders` | customer | Place a COD order that is saved to the account |
+| `GET /account/orders` | customer | My orders, newest 50 |
+| `GET /account/orders/{id}` | customer | One of my orders, in full |
+| `POST /account/orders/{id}/issues` | customer | Report a problem with one of my orders |
+| `GET /admin/products`, `POST /admin/products`, `PUT /admin/products/{id}` | admin | Catalog; set prices, details and stock |
+| `POST /admin/products/{id}/stock` | admin | Adjust stock by a difference (`change`, optional `reason`) |
 | `GET /admin/orders?status=` | admin | Newest 200 orders |
 | `PATCH /admin/orders/{id}/status` | admin | Move an order along; dispatch needs `courier` and `trackingRef` |
 | `PATCH /admin/orders/{id}/issue` | admin | Resolve a complaint: refund, replacement or rejected |
@@ -135,10 +154,25 @@ from any status before `DELIVERED`.
 - HTTPS only. No card data is ever handled.
 - Prices, stock and delivery fees are always read from the database; the client sends only product
   IDs and quantities.
-- Admin routes are checked twice: by API Gateway (valid Cognito token) and again by the function.
+- Admin and account routes are checked twice: by API Gateway (a valid Cognito token from the right
+  user pool) and again by the function, which reads which pool issued the token. A customer token
+  is refused on admin routes and the reverse.
+- A signed-in customer can open only their own orders. Someone else's order looks exactly like one
+  that doesn't exist.
+- **Guest tracking is by order ID alone**, which is what the requirement asks for and means the
+  ID works like a password for that order. Three things limit what that exposes: the ID's random
+  part can't be guessed, the tracking answer masks the name and phone number and leaves out the
+  address, and acting on the order (reporting a problem) additionally needs the phone number it
+  was placed with. Anyone the customer forwards the ID to can see what was ordered and where it
+  has got to, and nothing more.
 - Customers never see staff email addresses in an order's timeline.
-- A customer's phone number is sent in request bodies, never in an address, so it doesn't appear
-  in access logs.
+- Order IDs and phone numbers are sent in request bodies, never in an address, so they don't
+  appear in access logs.
+- **Sign-in tokens in the browser.** The website keeps only the short-lived ID token (customers:
+  one day, in the browser's local storage; admins: eight hours, for the tab only) and no refresh
+  token. A Content-Security-Policy header allows only the site's own scripts and connections to
+  the site and Cognito, which limits what an injected script could do.
+- Sign-in answers don't reveal whether an email address has an account.
 - Input is validated strictly: `"5"` is not a number, `1.5` is not a quantity.
 - Request rate is capped at API Gateway (50 a second, bursts of 100).
 - The database has point-in-time recovery (restore to any minute of the last 35 days) and deletion
@@ -154,7 +188,17 @@ from any status before `DELIVERED`.
 3. A scheduled function cancels orders still `PAYMENT_PENDING` after 15 minutes, which returns
    their stock through the existing cancel path.
 
-The gateway secret belongs in AWS Secrets Manager or SSM Parameter Store, not in code.
+The gateway secret belongs in AWS Secrets Manager or SSM Parameter Store, not in code. The
+interface to implement, with these steps in more detail, is the placeholder
+`service/PaymentGateway.java`.
+
+### Adding Google, Facebook or Apple sign-in later
+
+The customer user pool can federate with all three. The providers are registered on the pool with
+a hosted sign-in domain, and the website sends the customer there using the authorization-code
+flow with PKCE, then swaps the returned code for the same kind of token it uses today, so nothing
+downstream changes. The CDK code and the steps are in the placeholder block of
+`infra/lib/constructs/customer-auth.ts`.
 
 ## 7. Requirements coverage
 
@@ -164,19 +208,22 @@ The gateway secret belongs in AWS Secrets Manager or SSM Parameter Store, not in
 | FR-02 | Cart and checkout | **Done.** |
 | FR-03 | Payment | **COD only.** Gateway deferred (section 6). |
 | FR-04 | Orders | **Done.** |
-| FR-05 | Delivery | **Done.** Manual courier booking with reference. |
+| FR-05 | Delivery | **Done.** Manual courier booking; the admin records the tracking number at dispatch and the customer sees it. |
 | FR-06 | Serviceability | **Done.** |
 | FR-07 | Refund exceptions | **Done** as a report-and-decide flow. Refunds themselves are paid outside the system and the reference recorded. |
 | FR-08 | Admin and audit | **Done.** Any signed-in admin can do everything; there are no finer roles yet. |
 
-Not built, though the plan lists them for the MVP:
+Not built, though the plan lists it for the MVP:
 
-- **Customer login.** Replaced by guest checkout (section 1).
 - **Status notifications.** Customers see status on the Track page; nothing is sent to them. SMS and
   WhatsApp in India need a provider account and DLT registration.
 
+Customer login, which the first version left out, is now built with email and password; sign-in
+with Google, Facebook or Apple is a placeholder (section 6).
+
 Other known gaps: admin MFA can be enabled in Cognito but there is no enrolment screen; the admin
-order list shows the newest 200; alarms exist but don't notify anyone until an email is subscribed;
+order list shows the newest 200; a guest order can't yet be added to an account afterwards;
+verification emails use Cognito's built-in sender, which is limited to about 50 a day; alarms exist but don't notify anyone until an email is subscribed;
 no custom domain.
 
 ## 8. Cost

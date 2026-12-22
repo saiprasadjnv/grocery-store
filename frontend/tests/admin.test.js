@@ -4,9 +4,10 @@ import AdminAreas from '../src/components/admin/AdminAreas.vue';
 import AdminAudit from '../src/components/admin/AdminAudit.vue';
 import AdminOrders from '../src/components/admin/AdminOrders.vue';
 import AdminProducts from '../src/components/admin/AdminProducts.vue';
-import { session, signOut } from '../src/services/auth';
+import AdminApp from '../src/AdminApp.vue';
+import { session, signOut } from '../src/services/adminAuth';
 import AdminView from '../src/views/AdminView.vue';
-import { button, fakeBackend, order, products, reply } from './helpers';
+import { button, cognitoError, fakeBackend, order, products, reply } from './helpers';
 
 const TOKEN = 'test-token';
 
@@ -35,6 +36,28 @@ describe('admin sign-in', () => {
     expect(view.findAll('[role="tab"]').map((t) => t.text())).toEqual(['Orders', 'Products & stock', 'Delivery areas', 'Activity log']);
   });
 
+  it('is its own page, with a way back to the shop', async () => {
+    signOut();
+    const page = mount(AdminApp);
+    expect(page.find('.brand').attributes('href')).toBe('/admin');
+    expect(page.find('nav a').attributes('href')).toBe('/');
+    expect(page.find('nav a').text()).toBe('View the shop');
+    expect(page.text()).toContain('Admin sign-in');
+  });
+
+  it('signs in with the admin app client, never the customers one', async () => {
+    signOut();
+    const calls = fakeBackend({ 'COGNITO InitiateAuth': cognitoError('NotAuthorizedException', 'Incorrect username or password.') });
+    const view = mount(AdminView);
+    await view.find('input[type="email"]').setValue('owner@example.com');
+    await view.find('input[type="password"]').setValue('not-the-password');
+    await view.find('form').trigger('submit');
+    await flushPromises();
+    expect(calls.find((c) => c.key === 'COGNITO InitiateAuth').body.ClientId).toBe('admin123');
+    expect(view.text()).toContain('Incorrect username or password.');
+    expect(session.token).toBeNull();
+  });
+
   it('signs the admin out when the server says the session has ended', async () => {
     fakeBackend({ 'GET /api/admin/orders': reply(401, { message: 'Unauthorized' }) });
     const orders = mount(AdminOrders);
@@ -57,19 +80,28 @@ describe('admin orders', () => {
   it('sends the admin token and moves an order to the next step', async () => {
     const calls = fakeBackend({
       'GET /api/admin/orders': { items: [order] },
-      'PATCH /api/admin/orders/GR-TQFE8X-BFZY/status': { ...order, status: 'ACCEPTED' },
+      'PATCH /api/admin/orders/GR-TQFE8X-BFZY-K7M2/status': { ...order, status: 'ACCEPTED' },
     });
     const view = mount(AdminOrders);
     await flushPromises();
     expect(calls[0].headers.Authorization).toBe(`Bearer ${TOKEN}`);
     expect(view.text()).toContain('Asha Rao');
     expect(view.text()).toContain('2 × Toned Milk');
+    expect(view.text()).toContain('Guest order');
 
     await button(view, 'Accept order').trigger('click');
     await flushPromises();
     expect(calls.at(-1).body).toEqual({ status: 'ACCEPTED' });
     expect(view.find('.badge').text()).toBe('Accepted');
     expect(button(view, 'Mark as packed')).toBeDefined();
+  });
+
+  it('shows which account placed an order', async () => {
+    fakeBackend({ 'GET /api/admin/orders': { items: [{ ...order, accountId: 'account-1', accountEmail: 'asha@example.com' }] } });
+    const view = mount(AdminOrders);
+    await flushPromises();
+    expect(view.text()).toContain('Account: asha@example.com');
+    expect(view.text()).not.toContain('Guest order');
   });
 
   it('asks for courier details before dispatching', async () => {
@@ -94,7 +126,7 @@ describe('admin orders', () => {
   it('cancels only after confirmation', async () => {
     const calls = fakeBackend({
       'GET /api/admin/orders': { items: [order] },
-      'PATCH /api/admin/orders/GR-TQFE8X-BFZY/status': { ...order, status: 'CANCELLED' },
+      'PATCH /api/admin/orders/GR-TQFE8X-BFZY-K7M2/status': { ...order, status: 'CANCELLED' },
     });
     const view = mount(AdminOrders);
     await flushPromises();
@@ -113,7 +145,7 @@ describe('admin orders', () => {
   it('shows an error and reloads when another admin got there first', async () => {
     const calls = fakeBackend({
       'GET /api/admin/orders': { items: [order] },
-      'PATCH /api/admin/orders/GR-TQFE8X-BFZY/status': reply(409, { message: 'This order was just changed by someone else. Reload and try again.' }),
+      'PATCH /api/admin/orders/GR-TQFE8X-BFZY-K7M2/status': reply(409, { message: 'This order was just changed by someone else. Reload and try again.' }),
     });
     const view = mount(AdminOrders);
     await flushPromises();
@@ -157,7 +189,7 @@ describe('admin products', () => {
     expect(view.findAll('tbody tr')).toHaveLength(3);
     expect(view.find('.low').text()).toBe('0'); // low stock is highlighted
 
-    await view.findAll('tbody tr')[2].find('button').trigger('click');
+    await button(view.findAll('tbody tr')[2], 'Edit').trigger('click');
     const price = view.find('input[step="0.01"]');
     expect(price.element.value).toBe('320.5');
     await price.setValue('335.75');
@@ -169,6 +201,47 @@ describe('admin products', () => {
     expect(sent.url).toBe('/api/admin/products/p-rice');
     expect(sent.body).toMatchObject({ title: 'Sona Masoori Rice', price: 33575, stock: 12, active: true });
     expect(view.find('form').exists()).toBe(false);
+  });
+
+  it('adjusts stock by a difference, so orders placed meanwhile are not overwritten', async () => {
+    const calls = fakeBackend({
+      'GET /api/admin/products': { items: products },
+      'GET /api/products': { items: products },
+      'POST /api/admin/products/p-rice/stock': { ...products[2], stock: 22 },
+    });
+    const view = mount(AdminProducts);
+    await flushPromises();
+
+    await button(view.findAll('tbody tr')[2], 'Adjust stock').trigger('click');
+    expect(view.find('form h2').text()).toContain('Sona Masoori Rice (2 in stock)');
+    await view.find('form input[type="number"]').setValue('20');
+    await view.findAll('form input')[1].setValue('Delivery received');
+    await view.find('form').trigger('submit');
+    await flushPromises();
+
+    const sent = calls.find((c) => c.method === 'POST');
+    expect(sent.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(sent.body).toEqual({ change: 20, reason: 'Delivery received' });
+    expect(view.find('form').exists()).toBe(false);
+    expect(view.findAll('tbody tr')[2].text()).toContain('22');
+  });
+
+  it('refuses to take off more stock than there is, and shows the current number', async () => {
+    const calls = fakeBackend({
+      'GET /api/admin/products': { items: products },
+      'POST /api/admin/products/p-rice/stock': reply(409, { message: "Stock is 2 now, so it can't be changed by -5." }),
+    });
+    const view = mount(AdminProducts);
+    await flushPromises();
+    await button(view.findAll('tbody tr')[2], 'Adjust stock').trigger('click');
+    await view.find('form input[type="number"]').setValue('-5');
+    await view.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(calls.find((c) => c.method === 'POST').body).toEqual({ change: -5, reason: '' });
+    expect(view.text()).toContain("Stock is 2 now, so it can't be changed by -5.");
+    expect(view.find('form').exists()).toBe(true);
+    expect(calls.filter((c) => c.key === 'GET /api/admin/products')).toHaveLength(2); // reloaded to show the latest stock
   });
 
   it('adds a product and reports a refusal from the server', async () => {

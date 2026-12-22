@@ -3,9 +3,23 @@ import { vi } from 'vitest';
 
 export const reply = (status, body) => ({ __status: status, body });
 
+/** What the site's /config.json says: where admins and customers sign in. */
+export const config = { region: 'us-east-2', adminClientId: 'admin123', customerClientId: 'customer456' };
+
+/** A Cognito error reply, e.g. cognitoError('NotAuthorizedException', 'Incorrect username or password.'). */
+export const cognitoError = (type, message) => reply(400, { __type: type, message });
+
+/** Something shaped like a Cognito sign-in token: three dot-separated parts, the middle one holding the claims. */
+export function fakeToken(email, lifetimeSeconds = 3600) {
+  const claims = { sub: 'account-1', email, exp: Math.floor(Date.now() / 1000) + lifetimeSeconds };
+  const middle = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `header.${middle}.signature`;
+}
+
 /**
  * Replaces fetch. `routes` maps "METHOD /path" to a response body, a reply(status, body), or a
- * function of the request body returning either. Returns the list of calls made, for assertions.
+ * function of the request body returning either. Calls to Cognito are keyed "COGNITO <Action>",
+ * for example "COGNITO SignUp". Returns the list of calls made, for assertions.
  */
 export function fakeBackend(routes) {
   const calls = [];
@@ -14,9 +28,13 @@ export function fakeBackend(routes) {
     vi.fn(async (url, init = {}) => {
       const method = init.method || 'GET';
       const body = init.body ? JSON.parse(init.body) : undefined;
-      calls.push({ method, url, body, headers: init.headers || {} });
-      let result = routes[`${method} ${url}`];
-      if (result === undefined) result = reply(404, { message: `No fake for ${method} ${url}` });
+      const headers = init.headers || {};
+      const toCognito = url.startsWith('https://cognito-idp.');
+      const key = toCognito ? `COGNITO ${headers['X-Amz-Target'].split('.').pop()}` : `${method} ${url}`;
+      calls.push({ method, url, body, headers, key });
+      let result = routes[key];
+      if (result === undefined && key === 'GET /config.json') result = config;
+      if (result === undefined) result = reply(404, { message: `No fake for ${key}` });
       if (typeof result === 'function') result = result(body);
       const status = result?.__status || 200;
       const data = result?.__status ? result.body : result;
@@ -35,7 +53,7 @@ export const products = [
 ];
 
 export const order = {
-  id: 'GR-TQFE8X-BFZY',
+  id: 'GR-TQFE8X-BFZY-K7M2',
   status: 'PLACED',
   paymentMethod: 'COD',
   paymentStatus: 'PENDING',

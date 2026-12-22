@@ -1,5 +1,6 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { signOut } from '../src/services/customerAuth';
 import { cart, clearCart, setQty } from '../src/stores/cart';
 import { catalog } from '../src/stores/catalog';
 import CartView from '../src/views/CartView.vue';
@@ -10,6 +11,7 @@ import { button, fakeBackend, order, products, quote, reply } from './helpers';
 enableAutoUnmount(afterEach);
 
 beforeEach(() => {
+  signOut(); // these tests are a guest's view of the shop; tests/account.test.js covers signed-in customers
   localStorage.clear();
   clearCart();
   Object.assign(catalog, { items: [], loaded: false, loading: false, error: '' });
@@ -98,7 +100,7 @@ describe('cart and checkout', () => {
     expect(view.find('.total').text()).toContain('₹86');
   });
 
-  it('keeps Place order disabled until the details are valid, then places a COD order', async () => {
+  it('keeps Place order disabled until the details are valid, then places a guest COD order', async () => {
     const { view, calls } = await openCart({ 'POST /api/checkout/quote': quote, 'POST /api/orders': reply(201, order) });
     await view.find('input[autocomplete="postal-code"]').setValue('560001');
     await flushPromises();
@@ -109,7 +111,9 @@ describe('cart and checkout', () => {
     await button(view, 'Place order').trigger('click');
     await flushPromises();
 
-    const sent = calls.find((c) => c.method === 'POST' && c.url === '/api/orders').body;
+    const call = calls.find((c) => c.method === 'POST' && c.url === '/api/orders');
+    expect(call.headers).not.toHaveProperty('Authorization'); // a guest: no sign-in involved
+    const sent = call.body;
     expect(sent.paymentMethod).toBe('COD');
     expect(sent.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
     expect(sent.customer).toEqual({ name: 'Asha Rao', phone: '9876543210', address: '12 MG Road, Bengaluru', pin: '560001' });
@@ -117,10 +121,30 @@ describe('cart and checkout', () => {
     expect(sent).not.toHaveProperty('total'); // the browser never tells the server what to charge
 
     expect(view.text()).toContain('Order placed');
-    expect(view.text()).toContain('GR-TQFE8X-BFZY');
+    expect(view.text()).toContain('GR-TQFE8X-BFZY-K7M2');
     expect(view.text()).toContain('₹86');
+    expect(view.text()).toContain('Save this order ID');
+    expect(view.text()).toContain('the only way to track this order');
     expect(cart.lines).toEqual({});
-    expect(JSON.parse(localStorage.getItem('lastOrder'))).toEqual({ id: 'GR-TQFE8X-BFZY', phone: '9876543210' });
+    expect(JSON.parse(localStorage.getItem('lastOrder'))).toEqual({ id: 'GR-TQFE8X-BFZY-K7M2' });
+  });
+
+  it('tells a guest they can sign in, and offers cash on delivery only for now', async () => {
+    const { view } = await openCart({ 'POST /api/checkout/quote': quote });
+    expect(view.text()).toContain("You're ordering as a guest");
+    expect(view.find('a[href="#/account"]').text()).toContain('Sign in or create an account');
+
+    const options = view.findAll('input[name="payment"]');
+    expect(options.map((o) => o.attributes('value'))).toEqual(['COD', 'ONLINE']);
+    expect(options[0].element.checked).toBe(true);
+    expect(options[1].attributes('disabled')).toBeDefined(); // online payment is a placeholder
+    expect(view.text()).toContain('UPI or card (coming soon)');
+  });
+
+  it('remembers delivery details as they are typed, so signing in midway loses nothing', async () => {
+    const { view } = await openCart({ 'POST /api/checkout/quote': quote });
+    await fillDetails(view);
+    expect(JSON.parse(localStorage.getItem('customer'))).toEqual({ name: 'Asha Rao', phone: '9876543210', address: '12 MG Road, Bengaluru', pin: '560001' });
   });
 
   it('says so when the PIN code is not served', async () => {
@@ -165,8 +189,10 @@ describe('cart and checkout', () => {
 });
 
 describe('order tracking', () => {
+  // What tracking by order ID returns: progress and items, with the personal details masked.
   const dispatched = {
     ...order,
+    customer: { name: 'Asha', phone: '••••••3210', pin: '560001' },
     status: 'DISPATCHED',
     courier: 'Porter',
     trackingRef: 'PT-123',
@@ -176,16 +202,17 @@ describe('order tracking', () => {
   async function track(routes) {
     const calls = fakeBackend(routes);
     const view = mount(TrackView);
-    await view.find('input[placeholder="GR-XXXXXX-XXXX"]').setValue(' gr-tqfe8x-bfzy ');
-    await view.find('input[inputmode="numeric"]').setValue('9876543210');
+    await view.find('input[placeholder="GR-XXXXXX-XXXX-XXXX"]').setValue(' gr-tqfe8x-bfzy-k7m2 ');
     await view.find('form').trigger('submit');
     await flushPromises();
     return { view, calls };
   }
 
-  it('finds an order by ID and phone number and shows where it is', async () => {
+  it('finds an order by its order ID alone and shows where it is', async () => {
     const { view, calls } = await track({ 'POST /api/orders/lookup': dispatched });
-    expect(calls[0].body).toEqual({ orderId: 'GR-TQFE8X-BFZY', phone: '9876543210' });
+    expect(view.findAll('form input')).toHaveLength(1); // the order ID is all that is asked for
+    expect(calls[0].body).toEqual({ orderId: 'GR-TQFE8X-BFZY-K7M2' });
+    expect(view.text()).toContain('Delivering to Asha, PIN code 560001');
     expect(view.find('.badge').text()).toBe('Out for delivery');
     expect(view.findAll('.steps li.done')).toHaveLength(4);
     expect(view.text()).toContain('Porter');
@@ -195,21 +222,31 @@ describe('order tracking', () => {
 
   it('says so when nothing matches', async () => {
     const { view } = await track({
-      'POST /api/orders/lookup': reply(404, { message: "We couldn't find an order with that order ID and mobile number." }),
+      'POST /api/orders/lookup': reply(404, { message: "We couldn't find an order with that ID. Check it and try again." }),
     });
     expect(view.text()).toContain("We couldn't find an order");
     expect(view.find('.panel').exists()).toBe(false);
   });
 
-  it('lets the customer report a problem once', async () => {
+  it('opens the last guest order placed in this browser without retyping its ID', async () => {
+    localStorage.setItem('lastOrder', JSON.stringify({ id: 'GR-TQFE8X-BFZY-K7M2' }));
+    const calls = fakeBackend({ 'POST /api/orders/lookup': dispatched });
+    const view = mount(TrackView);
+    await flushPromises();
+    expect(calls[0].body).toEqual({ orderId: 'GR-TQFE8X-BFZY-K7M2' });
+    expect(view.find('.badge').text()).toBe('Out for delivery');
+  });
+
+  it('lets a guest report a problem once, proving the order is theirs with its phone number', async () => {
     const reported = { ...dispatched, issue: { status: 'OPEN', reason: 'DAMAGED', note: 'leaking', createdAt: 'x' } };
     const { view, calls } = await track({
       'POST /api/orders/lookup': dispatched,
-      'POST /api/orders/GR-TQFE8X-BFZY/issues': reported,
+      'POST /api/orders/GR-TQFE8X-BFZY-K7M2/issues': reported,
     });
     await button(view, 'Something wrong').trigger('click');
     await view.find('select').setValue('DAMAGED');
     await view.find('textarea').setValue('leaking');
+    await view.find('input[inputmode="numeric"]').setValue('9876543210');
     await button(view, 'Report problem').element.form.dispatchEvent(new Event('submit'));
     await flushPromises();
 

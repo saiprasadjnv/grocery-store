@@ -11,6 +11,7 @@ import com.grocery.domain.Inputs.PlaceOrder;
 import com.grocery.domain.Inputs.ProductDetails;
 import com.grocery.domain.Inputs.QuoteRequest;
 import com.grocery.domain.Inputs.StatusChange;
+import com.grocery.domain.Inputs.StockChange;
 import com.grocery.http.Created;
 import com.grocery.http.Router;
 import com.grocery.service.AuditLog;
@@ -31,18 +32,25 @@ final class ApiRoutes {
                 .open("GET", "/products", r -> items(catalog.list(r.query("category"), r.query("q"), false)))
                 .open("GET", "/serviceability/{pin}", r -> delivery.check(r.param("pin")))
                 .open("POST", "/checkout/quote", r -> checkout.quote(r.body(QuoteRequest.class)))
-                .open("POST", "/orders", r -> placeOrder(checkout, r.body(PlaceOrder.class)))
-                // The phone number travels in the body, not the address, so it stays out of access logs.
-                .open("POST", "/orders/lookup", r -> {
-                    OrderLookup lookup = r.body(OrderLookup.class);
-                    return orders.forCustomer(lookup.orderId(), lookup.phone());
-                })
+                // A guest order: no account, so it can only be found again by its order ID.
+                .open("POST", "/orders", r -> placed(checkout.placeOrder(r.body(PlaceOrder.class), null)))
+                // The order ID travels in the body, not the address, so it stays out of access logs.
+                .open("POST", "/orders/lookup", r -> orders.track(r.body(OrderLookup.class).orderId()))
                 .open("POST", "/orders/{id}/issues", r -> orders.raiseIssue(r.param("id"), r.body(IssueReport.class)))
+                // TODO(payments): .open("POST", "/payments/webhook", ...) for the payment gateway's
+                // notifications. See PaymentGateway.java.
+
+                // ---- Signed-in customers only
+                .customer("GET", "/account/orders", r -> items(orders.forAccount(r.customer())))
+                .customer("POST", "/account/orders", r -> placed(checkout.placeOrder(r.body(PlaceOrder.class), r.customer())))
+                .customer("GET", "/account/orders/{id}", r -> orders.ownedBy(r.param("id"), r.customer()))
+                .customer("POST", "/account/orders/{id}/issues", r -> orders.raiseIssue(r.param("id"), r.body(IssueReport.class), r.customer()))
 
                 // ---- Signed-in admins only
                 .admin("GET", "/admin/products", r -> items(catalog.list(r.query("category"), r.query("q"), true)))
                 .admin("POST", "/admin/products", r -> new Created(catalog.save(null, r.body(ProductDetails.class), r.admin())))
                 .admin("PUT", "/admin/products/{id}", r -> catalog.save(r.param("id"), r.body(ProductDetails.class), r.admin()))
+                .admin("POST", "/admin/products/{id}/stock", r -> catalog.adjustStock(r.param("id"), r.body(StockChange.class), r.admin()))
                 .admin("GET", "/admin/orders", r -> items(orders.list(r.query("status"))))
                 .admin("PATCH", "/admin/orders/{id}/status", r -> orders.changeStatus(r.param("id"), r.body(StatusChange.class), r.admin()))
                 .admin("PATCH", "/admin/orders/{id}/issue", r -> orders.resolveIssue(r.param("id"), r.body(IssueResolution.class), r.admin()))
@@ -53,8 +61,7 @@ final class ApiRoutes {
     }
 
     /** 201 for a new order; 200 with the original order when the same request arrives again. */
-    private static Object placeOrder(CheckoutService checkout, PlaceOrder in) {
-        CheckoutService.Placed placed = checkout.placeOrder(in);
+    private static Object placed(CheckoutService.Placed placed) {
         return placed.created() ? new Created(placed.order()) : placed.order();
     }
 

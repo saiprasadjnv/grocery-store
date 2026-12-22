@@ -13,10 +13,16 @@ import { Construct } from 'constructs';
 
 const JAR = path.join(__dirname, '../../../backend/target/grocery-api.jar');
 
+/** A Cognito user pool and the app client the website signs in with. */
+export interface SignIn {
+  readonly userPool: cognito.IUserPool;
+  readonly webClient: cognito.IUserPoolClient;
+}
+
 export interface BackendProps {
   readonly table: dynamodb.ITable;
-  readonly userPool: cognito.IUserPool;
-  readonly userPoolClient: cognito.IUserPoolClient;
+  readonly admins: SignIn;
+  readonly customers: SignIn;
 }
 
 /**
@@ -44,7 +50,11 @@ export class Backend extends Construct {
       snapStart: lambda.SnapStartConf.ON_PUBLISHED_VERSIONS,
       environment: {
         TABLE_NAME: props.table.tableName,
-        USER_POOL_CLIENT_ID: props.userPoolClient.userPoolClientId,
+        // The function tells admins from customers by which user pool issued the sign-in token.
+        ADMIN_USER_POOL_ID: props.admins.userPool.userPoolId,
+        ADMIN_CLIENT_ID: props.admins.webClient.userPoolClientId,
+        CUSTOMER_USER_POOL_ID: props.customers.userPool.userPoolId,
+        CUSTOMER_CLIENT_ID: props.customers.webClient.userPoolClientId,
       },
       logGroup: new logs.LogGroup(this, 'Logs', {
         retention: logs.RetentionDays.ONE_MONTH,
@@ -69,7 +79,15 @@ export class Backend extends Construct {
       path: '/api/admin/{proxy+}',
       methods: [apigwv2.HttpMethod.ANY],
       integration,
-      authorizer: new HttpUserPoolAuthorizer('Admins', props.userPool, { userPoolClients: [props.userPoolClient] }),
+      authorizer: new HttpUserPoolAuthorizer('Admins', props.admins.userPool, { userPoolClients: [props.admins.webClient] }),
+    });
+    // The same for /api/account/*, which needs a signed-in customer. Each route accepts tokens
+    // from its own user pool only, so a customer's token is refused on the admin routes.
+    this.httpApi.addRoutes({
+      path: '/api/account/{proxy+}',
+      methods: [apigwv2.HttpMethod.ANY],
+      integration,
+      authorizer: new HttpUserPoolAuthorizer('Customers', props.customers.userPool, { userPoolClients: [props.customers.webClient] }),
     });
 
     // A ceiling on request rate: protects the shop from floods and you from a surprise bill.

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { api } from '../services/api';
+import { account, customerSignIn } from '../services/customerAuth';
 import { cart, clearCart, setQty } from '../stores/cart';
 import { catalog, loadCatalog } from '../stores/catalog';
 import { rupees } from '../utils/format';
@@ -14,6 +15,8 @@ function savedCustomer() {
   }
 }
 const form = reactive({ name: '', phone: '', address: '', pin: '', ...savedCustomer() });
+// Kept as it is typed, so going off to sign in and coming back doesn't lose the delivery details.
+watch(form, (details) => localStorage.setItem('customer', JSON.stringify(details)));
 
 const lines = computed(() =>
   Object.entries(cart.lines).map(([id, qty]) => ({ id, qty, product: catalog.items.find((p) => p.id === id) })),
@@ -52,7 +55,7 @@ async function refreshQuote() {
 // One key per version of the cart: a retry or double tap sends the same key, so it can't create a second order.
 let idempotencyKey = crypto.randomUUID();
 watch(
-  () => [form.pin, JSON.stringify(cart.lines)],
+  () => [form.pin, JSON.stringify(cart.lines), account.token],
   () => {
     idempotencyKey = crypto.randomUUID();
     refreshQuote();
@@ -73,14 +76,18 @@ const detailsValid = computed(
 const placing = ref(false);
 const orderError = ref('');
 const placed = ref(null);
+const placedAsGuest = ref(false);
 
 async function placeOrder() {
   if (placing.value) return;
   placing.value = true;
   orderError.value = '';
+  // A signed-in customer's order is saved to their account; anyone else orders as a guest.
+  const signedIn = Boolean(account.token);
   try {
-    const order = await api('/orders', {
+    const order = await api(signedIn ? '/account/orders' : '/orders', {
       method: 'POST',
+      signIn: signedIn ? customerSignIn : undefined,
       body: {
         idempotencyKey,
         paymentMethod: 'COD',
@@ -88,8 +95,9 @@ async function placeOrder() {
         items: items.value,
       },
     });
-    localStorage.setItem('customer', JSON.stringify(form));
-    localStorage.setItem('lastOrder', JSON.stringify({ id: order.id, phone: form.phone }));
+    // Remembered in this browser so the Track page can open a guest order without retyping its ID.
+    if (!signedIn) localStorage.setItem('lastOrder', JSON.stringify({ id: order.id }));
+    placedAsGuest.value = !signedIn;
     placed.value = order;
     clearCart();
     loadCatalog(true);
@@ -112,12 +120,17 @@ async function placeOrder() {
     <p>
       Your order ID is <strong class="order-id">{{ placed.id }}</strong>
     </p>
+    <p v-if="placedAsGuest" class="notice warn">
+      <strong>Save this order ID.</strong> You ordered as a guest, so it is the only way to track this order.
+    </p>
+    <p v-else class="notice ok">This order is saved to your account, under My orders.</p>
     <p>
       Please keep <strong>{{ rupees(placed.total) }}</strong> ready to pay on delivery.
       <span v-if="placed.eta">Expected: {{ placed.eta }}.</span>
     </p>
     <p class="actions">
-      <a class="btn" href="#/track">Track this order</a>
+      <a v-if="placedAsGuest" class="btn" href="#/track">Track this order</a>
+      <a v-else class="btn" href="#/account">See my orders</a>
       <a class="btn ghost" href="#/">Keep shopping</a>
     </p>
   </section>
@@ -147,6 +160,14 @@ async function placeOrder() {
         <p v-for="p in quote.problems" :key="p.productId">{{ p.message }}</p>
         <button type="button" class="btn small" @click="fixCart">Update my cart</button>
       </div>
+
+      <p v-if="account.token" class="notice ok">
+        Signed in as {{ account.email }}. This order will be saved under <a href="#/account">My orders</a>.
+      </p>
+      <p v-else class="notice">
+        You're ordering as a guest: you'll get an order ID to track it with.
+        <a href="#/account">Sign in or create an account</a> to keep all your orders in one place.
+      </p>
 
       <h2>Delivery details</h2>
       <form class="form" @submit.prevent="placeOrder">
@@ -183,7 +204,13 @@ async function placeOrder() {
         <div><dt>Delivery</dt><dd>{{ quote?.serviceable ? rupees(quote.deliveryFee) : 'Enter PIN code' }}</dd></div>
         <div class="total"><dt>To pay</dt><dd>{{ rupees(quote?.serviceable ? quote.total : subtotal) }}</dd></div>
       </dl>
-      <p class="pay-method">💵 Cash on delivery</p>
+      <fieldset class="pay-options">
+        <legend>Payment</legend>
+        <label><input type="radio" name="payment" value="COD" checked /> 💵 Cash on delivery</label>
+        <!-- TODO(payments): PLACEHOLDER. Enable this option once a payment gateway is connected;
+             the steps are in backend/.../service/PaymentGateway.java and the README's to-do list. -->
+        <label class="disabled"><input type="radio" name="payment" value="ONLINE" disabled /> 📱 UPI or card <span class="muted">(coming soon)</span></label>
+      </fieldset>
       <p v-if="orderError" class="notice error">{{ orderError }}</p>
       <button type="button" class="btn block" :disabled="!quote?.ok || !detailsValid || placing" @click="placeOrder">
         {{ placing ? 'Placing order…' : 'Place order' }}

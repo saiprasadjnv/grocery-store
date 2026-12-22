@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue';
+import { adminSignIn } from '../../services/adminAuth';
 import { api } from '../../services/api';
 import { DECISION_LABEL, REASON_LABEL, STATUS_LABEL, dateTime, rupees } from '../../utils/format';
 
@@ -36,7 +37,7 @@ async function load() {
   loading.value = true;
   error.value = '';
   try {
-    orders.value = (await api('/admin/orders', { admin: true })).items;
+    orders.value = (await api('/admin/orders', { signIn: adminSignIn })).items;
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -53,7 +54,7 @@ async function change(order, path, body) {
   busyId.value = order.id;
   error.value = '';
   try {
-    replace(await api(`/admin/orders/${order.id}/${path}`, { method: 'PATCH', admin: true, body }));
+    replace(await api(`/admin/orders/${order.id}/${path}`, { method: 'PATCH', signIn: adminSignIn, body }));
     return true;
   } catch (e) {
     // 409 means the order changed under us: show the latest, then say why nothing happened.
@@ -113,6 +114,10 @@ function resolution(order) {
         <div>
           <strong>{{ o.customer.name }}</strong> · <a :href="`tel:${o.customer.phone}`">{{ o.customer.phone }}</a>
           <div class="muted">{{ o.customer.address }}, {{ o.customer.pin }}</div>
+          <div class="muted">{{ o.accountId ? `Account: ${o.accountEmail || 'signed-in customer'}` : 'Guest order' }}</div>
+          <!-- TODO(courier): the tracking number is recorded when the order is dispatched. Editing
+               it afterwards and linking to the courier's tracking page are not built yet
+               (see OrderService.java). -->
           <div v-if="o.trackingRef" class="muted">Courier: {{ o.courier }} · {{ o.trackingRef }}</div>
         </div>
         <ul class="pick-list">

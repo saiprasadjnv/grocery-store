@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Invites a shop admin. Cognito emails them a temporary password; they choose their own the first
-# time they sign in at <shop address>/#/admin.
+# time they sign in at <shop address>/admin. This is the only way to become an admin: the admin
+# page has no sign-up, and customer accounts live in a separate user pool.
 #
 #   scripts/create-admin.sh owner@example.com --profile my-profile
 set -euo pipefail
@@ -18,4 +19,8 @@ aws cognito-idp admin-create-user \
   --desired-delivery-mediums EMAIL \
   --query 'User.UserStatus' --output text "$@"
 
+site=$(aws cloudformation describe-stacks --stack-name GroceryStore \
+  --query "Stacks[0].Outputs[?OutputKey=='SiteUrl'].OutputValue" --output text "$@")
+
 echo "Invitation sent to $email. The temporary password in it is valid for 7 days."
+echo "Sign in at ${site%/}/admin"

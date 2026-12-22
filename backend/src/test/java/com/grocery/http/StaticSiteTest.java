@@ -13,7 +13,7 @@ import java.util.zip.GZIPInputStream;
 import org.junit.jupiter.api.Test;
 
 class StaticSiteTest {
-    private final StaticSite site = new StaticSite("us-east-2", "client123");
+    private final StaticSite site = new StaticSite("us-east-2", "admin123", "customer456");
 
     private static String text(StaticSite.Reply reply) throws Exception {
         byte[] bytes = reply.base64() ? Base64.getDecoder().decode(reply.body()) : reply.body().getBytes(StandardCharsets.UTF_8);
@@ -46,8 +46,28 @@ class StaticSiteTest {
     @Test
     void configCarriesTheSignInSettings() throws Exception {
         StaticSite.Reply reply = site.serve("GET", "/config.json", false);
-        assertEquals("{\"region\":\"us-east-2\",\"userPoolClientId\":\"client123\"}", text(reply));
+        assertEquals("{\"region\":\"us-east-2\",\"adminClientId\":\"admin123\",\"customerClientId\":\"customer456\"}", text(reply));
         assertEquals("no-store", reply.headers().get("Cache-Control"));
+    }
+
+    @Test
+    void adminHasItsOwnPageSeparateFromTheShop() throws Exception {
+        for (String path : new String[] {"/admin", "/admin/", "/admin/orders"}) {
+            StaticSite.Reply reply = site.serve("GET", path, false);
+            assertEquals(200, reply.status(), path);
+            assertTrue(text(reply).contains("admin page"), path);
+            assertEquals("no-cache", reply.headers().get("Cache-Control"), path);
+        }
+        assertFalse(text(site.serve("GET", "/", false)).contains("admin page"));
+        assertFalse(text(site.serve("GET", "/administrator", false)).contains("admin page"));
+    }
+
+    @Test
+    void pagesMayOnlyRunTheirOwnScriptsAndTalkToCognito() {
+        String policy = site.serve("GET", "/", false).headers().get("Content-Security-Policy");
+        assertTrue(policy.contains("script-src 'self';"), policy);
+        assertTrue(policy.contains("connect-src 'self' https://cognito-idp.us-east-2.amazonaws.com;"), policy);
+        assertTrue(policy.contains("frame-ancestors 'none'"), policy);
     }
 
     @Test

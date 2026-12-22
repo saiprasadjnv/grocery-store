@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue';
+import { adminSignIn } from '../../services/adminAuth';
 import { api } from '../../services/api';
 import { rupees } from '../../utils/format';
 
@@ -11,7 +12,7 @@ const form = reactive({ pin: '', feeRupees: '', eta: '' });
 async function load() {
   loading.value = true;
   try {
-    areas.value = (await api('/admin/pins', { admin: true })).items;
+    areas.value = (await api('/admin/pins', { signIn: adminSignIn })).items;
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -34,15 +35,15 @@ const save = () =>
   run(async () => {
     await api(`/admin/pins/${form.pin}`, {
       method: 'PUT',
-      admin: true,
+      signIn: adminSignIn,
       body: { deliveryFee: Math.round(Number(form.feeRupees) * 100), eta: form.eta, active: true },
     });
     Object.assign(form, { pin: '', feeRupees: '', eta: '' });
   });
 const toggle = (a) =>
-  run(() => api(`/admin/pins/${a.id}`, { method: 'PUT', admin: true, body: { deliveryFee: a.deliveryFee, eta: a.eta, active: !a.active } }));
+  run(() => api(`/admin/pins/${a.id}`, { method: 'PUT', signIn: adminSignIn, body: { deliveryFee: a.deliveryFee, eta: a.eta, active: !a.active } }));
 const remove = (a) => {
-  if (window.confirm(`Stop delivering to ${a.id}?`)) run(() => api(`/admin/pins/${a.id}`, { method: 'DELETE', admin: true }));
+  if (window.confirm(`Stop delivering to ${a.id}?`)) run(() => api(`/admin/pins/${a.id}`, { method: 'DELETE', signIn: adminSignIn }));
 };
 const edit = (a) => Object.assign(form, { pin: a.id, feeRupees: a.deliveryFee / 100, eta: a.eta });
 </script>

@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import com.grocery.domain.Account;
 import com.grocery.domain.Cart;
 import com.grocery.domain.Customer;
 import com.grocery.domain.HistoryEntry;
@@ -54,12 +55,17 @@ public class CheckoutService {
      * Places a cash-on-delivery order. Stock is taken and the order saved in one all-or-nothing
      * write, so two customers can never buy the same last item. Sending the same idempotencyKey
      * again (a double tap, a retry on a bad connection) returns the first order instead of a new one.
+     *
+     * @param account the signed-in customer placing the order, or null for a guest. An account's
+     *                orders are listed under "My orders"; a guest's can only be found by order ID.
      */
-    public Placed placeOrder(PlaceOrder in) {
+    public Placed placeOrder(PlaceOrder in, Account account) {
         String key = Validate.idempotencyKey(in.idempotencyKey());
         Order earlier = orderFor(key);
         if (earlier != null) return new Placed(earlier, false);
 
+        // TODO(payments): accept "ONLINE" here once a payment gateway is connected. The steps are
+        // in PaymentGateway.java and in the README's to-do list.
         if (!Order.CASH_ON_DELIVERY.equals(in.paymentMethod()))
             throw new ApiException(400, "Only cash on delivery is available right now.");
         if (in.customer() == null) throw new ApiException(400, "Delivery details are required.");
@@ -79,7 +85,8 @@ public class CheckoutService {
         String at = Ids.timestamp(now);
         Order order = new Order(Ids.newOrderId(now.getEpochSecond()), OrderStatus.PLACED, Order.CASH_ON_DELIVERY,
                 Order.PAYMENT_PENDING, customer, quote.items(), quote.subtotal(), quote.deliveryFee(), quote.total(),
-                quote.eta(), null, null, at, at, List.of(new HistoryEntry(at, OrderStatus.PLACED, "customer", null)), null);
+                quote.eta(), null, null, at, at, List.of(new HistoryEntry(at, OrderStatus.PLACED, "customer", null)), null,
+                account == null ? null : account.id(), account == null ? null : account.email());
 
         List<TransactWriteItem> writes = new ArrayList<>();
         for (OrderLine line : order.items()) writes.add(catalog.takeStock(line.productId(), line.qty(), at));

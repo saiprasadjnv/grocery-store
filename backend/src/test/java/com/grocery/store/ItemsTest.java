@@ -48,15 +48,17 @@ class ItemsTest {
                 5600, 3000, 8600, "Same day", "Porter", "PT-1", "2026-01-01T10:00:00Z", "2026-01-01T12:00:00Z",
                 List.of(new HistoryEntry("2026-01-01T10:00:00Z", OrderStatus.PLACED, "customer", null),
                         new HistoryEntry("2026-01-01T12:00:00Z", OrderStatus.DISPATCHED, "owner@example.com", "left at 12")),
-                Issue.open(IssueReason.DAMAGED, "leaking", "2026-01-02T09:00:00Z"));
+                Issue.open(IssueReason.DAMAGED, "leaking", "2026-01-02T09:00:00Z"), "account-1", "asha@example.com");
         assertEquals(order, roundTrip(order, order.id(), Order.class));
     }
 
     @Test
     void emptyFieldsAreLeftOut() {
         Order order = new Order("GR-1", OrderStatus.PLACED, "COD", "PENDING", new Customer("A", "9876543210", "x", "560001"),
-                List.of(), 0, 0, 0, "", null, null, "t", "t", List.of(), null);
+                List.of(), 0, 0, 0, "", null, null, "t", "t", List.of(), null, null, null);
         Map<String, AttributeValue> item = Items.write(order);
+        // A guest order must have no accountId at all: that is what keeps it out of the "my orders" index.
+        assertFalse(item.containsKey("accountId"));
         assertFalse(item.containsKey("courier"));
         assertFalse(item.containsKey("issue"));
         assertTrue(item.containsKey("history"));
@@ -68,7 +70,8 @@ class ItemsTest {
                 List.of(), 0, 0, 0, "", null, null, "t", "t",
                 List.of(new HistoryEntry("t", OrderStatus.PLACED, "customer", null),
                         new HistoryEntry("t", OrderStatus.ACCEPTED, "owner@example.com", null)),
-                Issue.open(IssueReason.EXPIRED, "", "t").resolved(com.grocery.domain.IssueDecision.REFUND, "sorry", "R-1", "t", "owner@example.com"));
+                Issue.open(IssueReason.EXPIRED, "", "t").resolved(com.grocery.domain.IssueDecision.REFUND, "sorry", "R-1", "t", "owner@example.com"),
+                null, null);
         Order seen = order.forCustomer();
         assertEquals(List.of("you", "store"), seen.history().stream().map(HistoryEntry::by).toList());
         assertEquals(null, seen.issue().resolvedBy());

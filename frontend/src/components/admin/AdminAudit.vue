@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, ref } from 'vue';
+import { adminSignIn } from '../../services/adminAuth';
 import { api } from '../../services/api';
 import { dateTime } from '../../utils/format';
 
@@ -10,6 +11,7 @@ const error = ref('');
 const ACTION_LABEL = {
   PRODUCT_CREATED: 'Product added',
   PRODUCT_UPDATED: 'Product changed',
+  STOCK_ADJUSTED: 'Stock adjusted',
   PIN_SAVED: 'Delivery area saved',
   PIN_REMOVED: 'Delivery area removed',
   ORDER_STATUS: 'Order status changed',
@@ -18,7 +20,7 @@ const ACTION_LABEL = {
 
 onMounted(async () => {
   try {
-    entries.value = (await api('/admin/audit', { admin: true })).items;
+    entries.value = (await api('/admin/audit', { signIn: adminSignIn })).items;
   } catch (e) {
     error.value = e.message;
   } finally {

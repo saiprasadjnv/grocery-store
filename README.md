@@ -1,13 +1,13 @@
 # Fresh Basket: a small grocery shop on AWS
 
 A working online grocery shop: customers browse, check delivery to their PIN code and order with
-cash on delivery; the shop owner manages products, stock, delivery areas and orders from an admin
-screen.
+cash on delivery, as a guest or with an account; the shop owner manages products, stock, delivery
+areas and orders from a separate admin page.
 
 - **Frontend:** Vue 3 (Vite), one responsive web app for phones and desktops
 - **Backend:** Java 21 on AWS Lambda, no framework
 - **Data:** one DynamoDB table
-- **Admin sign-in:** Amazon Cognito
+- **Sign-in:** Amazon Cognito, with customers and admins in two separate user pools
 - **Infrastructure:** AWS CDK (TypeScript)
 
 Nothing runs while the shop is idle, so it costs close to nothing at small scale.
@@ -20,13 +20,14 @@ The reasoning behind the design, and how it differs from the original plan, is i
 flowchart LR
   B["Browser<br/>(Vue app)"] -->|HTTPS| G["API Gateway"]
   B -.->|optional| CF["CloudFront CDN"] -.-> G
-  G -->|"/api/admin/*"| C["Cognito<br/>checks admin token"]
+  G -->|"/api/admin/*<br/>/api/account/*"| C["Cognito<br/>checks the sign-in token"]
   G --> L["Lambda function<br/>Java 21"]
   L --> D[("DynamoDB")]
 ```
 
 One Lambda function serves both the website and the API (`/api/*`), so there is a single address
-and a single thing to deploy.
+and a single thing to deploy. The website is two pages: the shop at `/` and the admin screens at
+`/admin`. The shop does not link to the admin page or load its code.
 
 ## What's in the repository
 
@@ -36,21 +37,24 @@ backend/    Java API and website host (Maven)
     Handler.java      Lambda entry point
     ApiRoutes.java    every API address in one place
     domain/           records (Product, Order, ...), order statuses, input validation
-    service/          catalog, checkout, orders, delivery areas, audit log
+    service/          catalog, checkout, orders, delivery areas, audit log,
+                      PaymentGateway (placeholder)
     store/            DynamoDB access
-    http/             router, request parsing, static website
+    http/             router, request parsing, who is signed in, static website
     error/            ApiException
   src/test/           unit tests
-frontend/   Vue storefront and admin screens (Vite)
-  src/views/          Shop, Cart, Track order, Admin
-  src/components/     quantity stepper, admin tabs
-  src/services/       API client, Cognito sign-in
+frontend/   Vue storefront and admin screens (Vite), built as two pages
+  index.html, src/main.js, src/App.vue             the shop, served at /
+  admin/index.html, src/admin.js, src/AdminApp.vue the admin page, served at /admin
+  src/views/          Shop, Cart, Track order, Account (sign-in and My orders), Admin
+  src/components/     order details, account forms, quantity stepper, admin tabs
+  src/services/       API client, customer sign-in, admin sign-in
   src/stores/         cart, catalog
   tests/              component tests
 infra/      AWS CDK app
   lib/grocery-stack.ts        the shop's stack
   lib/deploy-access-stack.ts  optional: the role GitHub Actions deploys with
-  lib/constructs/             database, admin sign-in, backend, optional CDN
+  lib/constructs/             database, customer sign-in, admin sign-in, backend, optional CDN
   lib/seed-data.ts            sample products and PIN codes
 scripts/    build, deploy, turn on continuous deployment, invite an admin, end-to-end test
 .github/    the CI/CD workflow
@@ -83,7 +87,9 @@ products and three sample Bengaluru PIN codes; replace them from the admin scree
 scripts/create-admin.sh you@example.com --profile <name>
 ```
 
-Cognito emails a temporary password. Sign in at `<shop address>/#/admin` and choose your own.
+Cognito emails a temporary password. Sign in at `<shop address>/admin` and choose your own.
+Admins can only be invited this way: the admin page has no sign-up, and a customer account never
+works there.
 
 ### Check a deployment
 
@@ -92,8 +98,9 @@ scripts/smoke_test.py --profile <name>          # read-only, safe on a live shop
 scripts/smoke_test.py --profile <name> --full   # also runs test orders through the whole workflow
 ```
 
-`--full` creates a temporary admin, product, delivery area and two orders, and deletes all of them
-when it finishes.
+`--full` creates a temporary admin, two temporary customers, a product, a delivery area, a guest
+order and an account order, and deletes all of them when it finishes. The temporary sign-ins are
+created without sending any email.
 
 ### Deploy automatically from GitHub (optional)
 
@@ -162,22 +169,64 @@ GitHub Actions builds and tests both and synthesizes the CDK app on every push a
 
 - Browse and search the catalog; sold-out items can't be added.
 - See the delivery fee and delivery window for their PIN code before ordering; unserved PIN codes can't order.
-- Pay cash on delivery. No account is needed.
-- Track an order with its order ID and phone number.
-- Report an item that was wrong, damaged, expired, missing or not delivered.
+- Pay cash on delivery.
+- **Order with an account.** Create one with an email address and password (a code is emailed to
+  confirm the address), sign in, and every order placed while signed in is listed under
+  **My orders**, with its progress, courier and tracking number.
+- **Or order as a guest.** No sign-in. The order ID shown when the order is placed is the only way
+  to find it again, on the **Track order** page. Because the ID is all it takes, that page shows
+  the order's progress and items but masks personal details: first name, last four digits of the
+  phone number, PIN code, and no address.
+- Report an item that was wrong, damaged, expired, missing or not delivered. A guest confirms the
+  phone number the order was placed with; a signed-in customer doesn't need to.
 
-**Admins**
+**Admins** (at `/admin`, invited by email)
 
 - Move orders through Placed → Accepted → Packed → Dispatched → Delivered, or cancel them.
-  Dispatching records the courier and tracking reference. Cancelling before dispatch puts stock back.
-- Add and edit products, prices and stock; hide products from the shop.
+  Dispatching asks for the courier and the tracking number, which the customer then sees.
+  Cancelling before dispatch puts stock back.
+- **Keep inventory.** Add stock when a delivery arrives or take it off for damage with
+  **Adjust stock**, which changes the count by a difference and so is safe while orders are coming
+  in. Editing a product sets prices, details and an absolute stock figure. Stock goes down
+  automatically with each order, and sold-out items can't be ordered.
+- Add and hide products.
 - Manage delivery PIN codes, fees and delivery windows.
 - Resolve reported problems as refund, replacement or rejected.
-- See a log of every admin change.
+- See which orders came from an account and which from a guest.
+- See a log of every admin change, including each stock adjustment and its reason.
 
-**Not built yet:** online payment (UPI, cards), customer accounts, SMS or WhatsApp notifications,
-photo upload (products take a photo link or an emoji), a screen for admins to set up an
-authenticator app. See [docs/DESIGN.md](docs/DESIGN.md) for how each would be added.
+## To-dos
+
+Each of these has a placeholder in the code marked `TODO(...)`, with the steps written next to it.
+
+- [ ] **Sign-in with Google, Facebook or Apple.** `TODO(sso)`. Not built; the sign-in form says
+  "coming soon". Steps: create an OAuth app with each provider, add them to the customer user pool
+  as identity providers with a hosted sign-in domain, then finish `signInWithProvider()` in the
+  website using the authorization-code flow with PKCE. Full instructions and the CDK code to
+  uncomment are in [customer-auth.ts](infra/lib/constructs/customer-auth.ts); the website side is
+  in [customerAuth.js](frontend/src/services/customerAuth.js) and
+  [AccountForms.vue](frontend/src/components/AccountForms.vue).
+- [ ] **Payment gateway and UPI.** `TODO(payments)`. Not built; the cart shows "UPI or card (coming
+  soon)" disabled, and the API accepts cash on delivery only. This needs a merchant account with a
+  gateway (Razorpay, Cashfree, PhonePe, ...) first. The interface to implement and the seven steps
+  (pending-payment orders, webhook, expiry, refunds) are in
+  [PaymentGateway.java](backend/src/main/java/com/grocery/service/PaymentGateway.java); the places
+  to change are marked in `CheckoutService.java`, `ApiRoutes.java` and `CartView.vue`.
+- [x] **Admin records the delivery tracking number when an order ships.** Already works: an order
+  can't be marked dispatched without a courier and tracking number, both are stored on the order,
+  and the customer sees them. Still to do, `TODO(courier)` in
+  [OrderService.java](backend/src/main/java/com/grocery/service/OrderService.java):
+  - [ ] let an admin correct the tracking number after dispatch;
+  - [ ] turn the number into a link to the courier's tracking page;
+  - [ ] book the courier through its API so the number is filled in automatically.
+- [x] **Customers track orders under the Orders tab of their account, or by order ID for guest
+  orders.** Both work, as described above. Still to do:
+  - [ ] let a signed-in customer add an earlier guest order to their account;
+  - [ ] save delivery addresses to the account (today they are remembered in the browser).
+
+Also not built: SMS or WhatsApp notifications, photo upload (products take a photo link or an
+emoji), and a screen for admins to set up an authenticator app. See
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## Operating notes
 
@@ -190,6 +239,13 @@ authenticator app. See [docs/DESIGN.md](docs/DESIGN.md) for how each would be ad
   That is plenty for a small shop. AWS raises the limit as usage grows, and you can ask for more in
   the Service Quotas console (Lambda, "Concurrent executions").
 - **Money** is stored in paise. The admin screen takes and shows rupees.
+- **Customer sign-in lasts a day.** The browser keeps only a one-day sign-in token, so a customer
+  signs in again the next day.
+- **Verification emails.** Cognito's built-in sender is limited to about 50 emails a day (sign-up
+  codes and password resets). Before a real launch, verify a sender address in Amazon SES and
+  switch the customer user pool to it; the place is marked in `customer-auth.ts`.
+- **Customer passwords** need 8 characters with a lower-case letter and a number. Admin passwords
+  need 12 with upper and lower case and a number.
 
 ## Remove everything
 
@@ -197,6 +253,7 @@ authenticator app. See [docs/DESIGN.md](docs/DESIGN.md) for how each would be ad
 cd infra && npx cdk destroy --profile <name>
 ```
 
-This removes everything except the DynamoDB table, which is kept on purpose. To delete the table
-too, turn off its deletion protection in the DynamoDB console and delete it there. If you turned on
+This removes everything except the DynamoDB table and the customer accounts (the customer user
+pool), which are kept on purpose. To delete the table too, turn off its deletion protection in the
+DynamoDB console and delete it there; delete the user pool in the Cognito console. If you turned on
 deployment from GitHub, also remove its role as described above.

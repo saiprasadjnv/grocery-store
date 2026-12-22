@@ -3,6 +3,7 @@ import { Construct } from 'constructs';
 import { AdminAuth } from './constructs/admin-auth';
 import { Backend } from './constructs/backend';
 import { Cdn } from './constructs/cdn';
+import { CustomerAuth } from './constructs/customer-auth';
 import { Database } from './constructs/database';
 
 export interface GroceryStackProps extends StackProps {
@@ -14,7 +15,8 @@ export interface GroceryStackProps extends StackProps {
  * The whole shop:
  *
  *   browser -> [CloudFront, optional] -> API Gateway -> one Java Lambda function -> DynamoDB
- *                                                  \-> Cognito checks admin sign-in for /api/admin/*
+ *                                                  \-> Cognito checks sign-in: admins for /api/admin/*,
+ *                                                      customers for /api/account/* (two separate user pools)
  *
  * The function serves both the website and the API, so there is one thing to deploy.
  */
@@ -24,11 +26,8 @@ export class GroceryStack extends Stack {
 
     const database = new Database(this, 'Database');
     const auth = new AdminAuth(this, 'AdminAuth');
-    const backend = new Backend(this, 'Backend', {
-      table: database.table,
-      userPool: auth.userPool,
-      userPoolClient: auth.webClient,
-    });
+    const customers = new CustomerAuth(this, 'CustomerAuth');
+    const backend = new Backend(this, 'Backend', { table: database.table, admins: auth, customers });
     const cdn = props.cdn ? new Cdn(this, 'Cdn', { httpApi: backend.httpApi }) : undefined;
 
     new CfnOutput(this, 'SiteUrl', {
@@ -38,6 +37,8 @@ export class GroceryStack extends Stack {
     new CfnOutput(this, 'ApiGatewayUrl', { value: backend.httpApi.apiEndpoint });
     new CfnOutput(this, 'UserPoolId', { description: 'Where admin accounts live', value: auth.userPool.userPoolId });
     new CfnOutput(this, 'UserPoolClientId', { value: auth.webClient.userPoolClientId });
+    new CfnOutput(this, 'CustomerUserPoolId', { description: 'Where customer accounts live', value: customers.userPool.userPoolId });
+    new CfnOutput(this, 'CustomerUserPoolClientId', { value: customers.webClient.userPoolClientId });
     new CfnOutput(this, 'TableName', { value: database.table.tableName });
   }
 }

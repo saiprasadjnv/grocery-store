@@ -3,9 +3,9 @@ package com.grocery.service;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
+import com.grocery.domain.Account;
 import com.grocery.domain.HistoryEntry;
 import com.grocery.domain.Ids;
 import com.grocery.domain.Inputs.IssueReport;
@@ -27,7 +27,10 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
 /** Order tracking for customers, and the fulfilment workflow for admins. */
 public class OrderService {
     static final String KIND = "ORDER";
+    /** The table's index that groups orders by the account that placed them (see infra/lib/constructs/database.ts). */
+    private static final String BY_ACCOUNT = "byAccount";
     private static final int MAX_LISTED = 200;
+    private static final int MAX_PER_ACCOUNT = 50;
     /** "status" and "history" are reserved words in DynamoDB expressions, so they need aliases. */
     private static final Map<String, String> NAMES = Map.of("#status", "status", "#history", "history");
 
@@ -41,12 +44,33 @@ public class OrderService {
         this.audit = audit;
     }
 
-    /** A customer proves an order is theirs with its ID plus the phone number it was placed with. */
-    public Order forCustomer(String orderId, String phone) {
-        Order order = orderId == null ? null : table.get(KIND, orderId.trim().toUpperCase(Locale.ROOT), Order.class);
-        if (order == null || phone == null || !phone.trim().equals(order.customer().phone()))
-            throw new ApiException(404, "We couldn't find an order with that order ID and mobile number.");
-        return order.forCustomer();
+    /**
+     * Tracking by order ID alone, which is all a guest has. The ID is long and random, so it can't
+     * be guessed, and the answer leaves out the address and most of the name and phone number.
+     */
+    public Order track(String typedOrderId) {
+        String orderId = Ids.orderId(typedOrderId);
+        Order order = orderId == null ? null : table.get(KIND, orderId, Order.class);
+        if (order == null) throw new ApiException(404, "We couldn't find an order with that ID. Check it and try again.");
+        return order.forTracking();
+    }
+
+    /** A signed-in customer's own orders, newest first. */
+    public List<Order> forAccount(Account account) {
+        return table.listByIndex(BY_ACCOUNT, "accountId", account.id(), Order.class, true, MAX_PER_ACCOUNT).stream()
+                .map(Order::forCustomer)
+                .toList();
+    }
+
+    /** One of a signed-in customer's own orders, in full. Someone else's order looks the same as a missing one. */
+    public Order ownedBy(String orderId, Account account) {
+        return owned(orderId, account).forCustomer();
+    }
+
+    private Order owned(String orderId, Account account) {
+        Order order = table.get(KIND, orderId, Order.class);
+        if (order == null || !order.belongsTo(account)) throw new ApiException(404, "Order not found.");
+        return order;
     }
 
     /** The newest orders first, optionally only those in one status. */
@@ -74,7 +98,15 @@ public class OrderService {
         String detail = from + " → " + to;
 
         if (to == OrderStatus.DISPATCHED) {
-            // The courier is booked by hand for now, so the admin records who has the parcel.
+            // The courier is booked by hand for now, so the admin records who has the parcel and
+            // its tracking number, which links the shipment to this order. The customer sees both.
+            //
+            // TODO(courier): what is still missing here, in the order worth doing it:
+            //   1. Let an admin correct the courier or tracking number after dispatch, e.g. a new
+            //      PATCH /admin/orders/{id}/tracking that sets both and writes an audit entry.
+            //   2. Store a tracking link per courier and show it to the customer as a link.
+            //   3. Book the courier through its API (Shiprocket, Delhivery, ...) so the tracking
+            //      number is filled in automatically and status updates arrive by webhook.
             String courier = Validate.text(in.courier(), "courier", 2, 60);
             String trackingRef = Validate.text(in.trackingRef(), "trackingRef", 2, 60);
             set.append(", courier = :courier, trackingRef = :ref");
@@ -103,8 +135,21 @@ public class OrderService {
         return find(order.id());
     }
 
+    /** A guest reports a problem. They prove the order is theirs with the phone number it was placed with. */
     public Order raiseIssue(String orderId, IssueReport in) {
-        Order order = forCustomer(orderId, Validate.phone(in.phone()));
+        String phone = Validate.phone(in.phone());
+        Order order = table.get(KIND, orderId, Order.class);
+        if (order == null || !phone.equals(order.customer().phone()))
+            throw new ApiException(404, "That mobile number doesn't match this order.");
+        return openIssue(order, in).forTracking();
+    }
+
+    /** A signed-in customer reports a problem with one of their own orders. */
+    public Order raiseIssue(String orderId, IssueReport in, Account account) {
+        return openIssue(owned(orderId, account), in).forCustomer();
+    }
+
+    private Order openIssue(Order order, IssueReport in) {
         IssueReason reason = Validate.oneOf(IssueReason.class, in.reason(), "reason");
         String at = Ids.now();
         Issue issue = Issue.open(reason, Validate.optionalText(in.note(), "note", 500), at);
@@ -117,7 +162,7 @@ public class OrderService {
         } catch (TransactionCanceledException e) {
             throw new ApiException(409, "A problem has already been reported for this order. We'll be in touch.");
         }
-        return find(order.id()).forCustomer();
+        return find(order.id());
     }
 
     public Order resolveIssue(String orderId, IssueResolution in, String actor) {

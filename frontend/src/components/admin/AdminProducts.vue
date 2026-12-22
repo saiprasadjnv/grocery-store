@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue';
+import { adminSignIn } from '../../services/adminAuth';
 import { api } from '../../services/api';
 import { loadCatalog } from '../../stores/catalog';
 import { rupees } from '../../utils/format';
@@ -13,11 +14,43 @@ const saveError = ref('');
 
 const categories = computed(() => [...new Set(products.value.map((p) => p.category))]);
 
+// Stock adjustment: add what a delivery brought, or take off what was damaged or miscounted.
+const adjusting = ref(null); // { product, change, reason }
+const adjustError = ref('');
+
+function adjust(p) {
+  adjustError.value = '';
+  editing.value = null;
+  adjusting.value = { product: p, change: '', reason: '' };
+  window.scrollTo(0, 0);
+}
+
+async function applyAdjustment() {
+  const a = adjusting.value;
+  saving.value = true;
+  adjustError.value = '';
+  try {
+    const updated = await api(`/admin/products/${a.product.id}/stock`, {
+      method: 'POST',
+      signIn: adminSignIn,
+      body: { change: Math.round(Number(a.change)), reason: a.reason },
+    });
+    products.value = products.value.map((p) => (p.id === updated.id ? updated : p));
+    adjusting.value = null;
+    loadCatalog(true); // refresh the storefront copy too
+  } catch (err) {
+    adjustError.value = err.message;
+    if (err.status === 409) await load();
+  } finally {
+    saving.value = false;
+  }
+}
+
 async function load() {
   loading.value = true;
   error.value = '';
   try {
-    products.value = (await api('/admin/products', { admin: true })).items;
+    products.value = (await api('/admin/products', { signIn: adminSignIn })).items;
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -27,10 +60,12 @@ async function load() {
 onMounted(load);
 
 function add() {
+  adjusting.value = null;
   saveError.value = '';
   editing.value = { id: null, title: '', sku: '', category: '', unit: '', priceRupees: '', stock: 0, emoji: '', imageUrl: '', active: true };
 }
 function edit(p) {
+  adjusting.value = null;
   saveError.value = '';
   editing.value = { ...p, priceRupees: p.price / 100 };
   window.scrollTo(0, 0);
@@ -43,7 +78,7 @@ async function save() {
   try {
     await api(e.id ? `/admin/products/${e.id}` : '/admin/products', {
       method: e.id ? 'PUT' : 'POST',
-      admin: true,
+      signIn: adminSignIn,
       body: {
         title: e.title,
         sku: e.sku,
@@ -92,9 +127,23 @@ async function save() {
       </p>
     </form>
 
+    <form v-if="adjusting" class="form panel grid-form" @submit.prevent="applyAdjustment">
+      <h2>Adjust stock: {{ adjusting.product.title }} <span class="muted">({{ adjusting.product.stock }} in stock)</span></h2>
+      <label>
+        Add or remove
+        <input v-model="adjusting.change" type="number" step="1" min="-1000000" max="1000000" placeholder="20 to add, -3 to remove" required />
+      </label>
+      <label>Reason <input v-model.trim="adjusting.reason" maxlength="100" placeholder="Delivery received, damaged, recount… (optional)" /></label>
+      <p v-if="adjustError" class="notice error">{{ adjustError }}</p>
+      <p class="actions">
+        <button class="btn" :disabled="saving">{{ saving ? 'Saving…' : 'Apply' }}</button>
+        <button type="button" class="btn ghost" @click="adjusting = null">Cancel</button>
+      </p>
+    </form>
+
     <div class="toolbar">
       <span class="muted">{{ products.length }} products</span>
-      <button v-if="!editing" type="button" class="btn small" @click="add">Add product</button>
+      <button v-if="!editing && !adjusting" type="button" class="btn small" @click="add">Add product</button>
     </div>
     <p v-if="error" class="notice error">{{ error }}</p>
     <p v-if="loading" class="muted">Loading…</p>
@@ -112,7 +161,12 @@ async function save() {
             <td class="num">{{ rupees(p.price) }}</td>
             <td class="num"><span :class="{ low: p.stock <= 5 }">{{ p.stock }}</span></td>
             <td><span class="badge" :class="p.active ? 'delivered' : 'grey'">{{ p.active ? 'Visible' : 'Hidden' }}</span></td>
-            <td><button type="button" class="link" @click="edit(p)">Edit</button></td>
+            <td>
+              <div class="row-actions">
+                <button type="button" class="link" @click="adjust(p)">Adjust stock</button>
+                <button type="button" class="link" @click="edit(p)">Edit</button>
+              </div>
+            </td>
           </tr>
         </tbody>
       </table>

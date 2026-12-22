@@ -18,6 +18,7 @@ import com.grocery.http.Json;
 import com.grocery.http.Request;
 import com.grocery.http.Router;
 import com.grocery.http.StaticSite;
+import com.grocery.http.TokenReader;
 import com.grocery.service.AuditLog;
 import com.grocery.service.CatalogService;
 import com.grocery.service.CheckoutService;
@@ -38,6 +39,7 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
 
     private final Router router;
     private final StaticSite site;
+    private final TokenReader tokens;
 
     public Handler() {
         Table table = new Table(System.getenv("TABLE_NAME"));
@@ -47,7 +49,9 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
         CheckoutService checkout = new CheckoutService(table, catalog, delivery);
         OrderService orders = new OrderService(table, catalog, audit);
         this.router = ApiRoutes.create(catalog, delivery, checkout, orders, audit);
-        this.site = new StaticSite(System.getenv("AWS_REGION"), System.getenv("USER_POOL_CLIENT_ID"));
+        String region = System.getenv("AWS_REGION");
+        this.tokens = new TokenReader(region, System.getenv("ADMIN_USER_POOL_ID"), System.getenv("CUSTOMER_USER_POOL_ID"));
+        this.site = new StaticSite(region, System.getenv("ADMIN_CLIENT_ID"), System.getenv("CUSTOMER_CLIENT_ID"));
         table.prime();
         site.prime();
     }
@@ -84,19 +88,14 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
                 .build();
     }
 
-    private static Request request(String method, String path, APIGatewayV2HTTPEvent event) {
+    private Request request(String method, String path, APIGatewayV2HTTPEvent event) {
         List<String> segments = Arrays.stream(path.split("/")).filter(s -> !s.isEmpty()).skip(1).toList();
         String body = event.getBody();
         if (body != null && event.getIsBase64Encoded()) body = new String(Base64.getDecoder().decode(body), StandardCharsets.UTF_8);
-        return new Request(method, segments, event.getQueryStringParameters(), body, signedInAdmin(event));
-    }
-
-    /** The admin's email from the Cognito token that API Gateway verified, or null if there was none. */
-    private static String signedInAdmin(APIGatewayV2HTTPEvent event) {
+        // The claims of the sign-in token, present only on routes where API Gateway verified one.
         var authorizer = event.getRequestContext().getAuthorizer();
         Map<String, String> claims = authorizer == null || authorizer.getJwt() == null ? null : authorizer.getJwt().getClaims();
-        if (claims == null || claims.get("sub") == null) return null;
-        return claims.getOrDefault("email", claims.getOrDefault("cognito:username", claims.get("sub")));
+        return new Request(method, segments, event.getQueryStringParameters(), body, tokens.read(claims));
     }
 
     private static APIGatewayV2HTTPResponse json(int status, Object body) {

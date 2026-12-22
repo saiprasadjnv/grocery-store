@@ -10,7 +10,8 @@ import com.grocery.error.ApiException;
 
 /**
  * Maps "METHOD /path/{placeholder}" to code. Routes added with admin() only run for a signed-in
- * admin; API Gateway has already checked the token by then, and this is the second lock.
+ * admin and routes added with customer() only for a signed-in customer. API Gateway has already
+ * checked the token by then; this is the second lock.
  */
 public final class Router {
 
@@ -21,21 +22,27 @@ public final class Router {
 
     public record Result(int status, Object body) {}
 
-    private record Route(String method, List<String> pattern, boolean adminOnly, Action action) {}
+    private enum Access { EVERYONE, CUSTOMERS, ADMINS }
+
+    private record Route(String method, List<String> pattern, Access access, Action action) {}
 
     private final List<Route> routes = new ArrayList<>();
 
     public Router open(String method, String pattern, Action action) {
-        return add(method, pattern, false, action);
+        return add(method, pattern, Access.EVERYONE, action);
+    }
+
+    public Router customer(String method, String pattern, Action action) {
+        return add(method, pattern, Access.CUSTOMERS, action);
     }
 
     public Router admin(String method, String pattern, Action action) {
-        return add(method, pattern, true, action);
+        return add(method, pattern, Access.ADMINS, action);
     }
 
-    private Router add(String method, String pattern, boolean adminOnly, Action action) {
+    private Router add(String method, String pattern, Access access, Action action) {
         List<String> segments = Arrays.stream(pattern.split("/")).filter(s -> !s.isEmpty()).toList();
-        routes.add(new Route(method, segments, adminOnly, action));
+        routes.add(new Route(method, segments, access, action));
         return this;
     }
 
@@ -46,7 +53,12 @@ public final class Router {
             if (params == null) continue;
             pathExists = true;
             if (!route.method().equals(request.method())) continue;
-            if (route.adminOnly() && request.admin() == null) throw new ApiException(401, "Please sign in.");
+            boolean allowed = switch (route.access()) {
+                case EVERYONE -> true;
+                case CUSTOMERS -> request.customer() != null;
+                case ADMINS -> request.admin() != null;
+            };
+            if (!allowed) throw new ApiException(401, "Please sign in.");
             request.params(params);
             Object body = route.action().handle(request);
             return body instanceof Created created ? new Result(201, created.body()) : new Result(200, body);

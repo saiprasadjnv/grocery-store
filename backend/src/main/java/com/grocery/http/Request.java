@@ -5,6 +5,7 @@ import java.util.Map;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonMappingException;
+import com.grocery.domain.Account;
 import com.grocery.error.ApiException;
 
 /** One API call, independent of how it reached us (API Gateway today). */
@@ -15,19 +16,19 @@ public final class Request {
     private final List<String> path;
     private final Map<String, String> query;
     private final String body;
-    private final String admin;
+    private final Caller caller;
     private Map<String, String> params = Map.of();
 
     /**
-     * @param path  the path split on "/", without the leading "api" (so /api/orders/x is [orders, x])
-     * @param admin the signed-in admin's email, or null for an anonymous call
+     * @param path   the path split on "/", without the leading "api" (so /api/orders/x is [orders, x])
+     * @param caller who is signed in, or Caller.ANONYMOUS
      */
-    public Request(String method, List<String> path, Map<String, String> query, String body, String admin) {
+    public Request(String method, List<String> path, Map<String, String> query, String body, Caller caller) {
         this.method = method;
         this.path = List.copyOf(path);
         this.query = query == null ? Map.of() : query;
         this.body = body;
-        this.admin = admin;
+        this.caller = caller == null ? Caller.ANONYMOUS : caller;
     }
 
     public String method() {
@@ -38,9 +39,14 @@ public final class Request {
         return path;
     }
 
-    /** The signed-in admin's email. Null on public routes. */
+    /** The signed-in admin's email, or null if the caller is not an admin. */
     public String admin() {
-        return admin;
+        return caller.admin();
+    }
+
+    /** The signed-in customer's account, or null if the caller is not a signed-in customer. */
+    public Account customer() {
+        return caller.customer();
     }
 
     public String query(String name) {

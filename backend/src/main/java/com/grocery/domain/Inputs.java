@@ -17,8 +17,9 @@ public final class Inputs {
 
     public record PlaceOrder(String idempotencyKey, String paymentMethod, CustomerDetails customer, List<CartItem> items) {}
 
-    public record OrderLookup(String orderId, String phone) {}
+    public record OrderLookup(String orderId) {}
 
+    /** phone proves a guest order is yours; a signed-in customer reporting on their own order leaves it out. */
     public record IssueReport(String phone, String reason, String note) {}
 
     public record IssueResolution(String decision, String note, String refundRef) {}
@@ -27,6 +28,9 @@ public final class Inputs {
 
     public record ProductDetails(String sku, String title, String category, String unit, Long price, Long stock,
                                  Boolean active, String emoji, String imageUrl) {}
+
+    /** change is how many units to add (positive) or take away (negative). */
+    public record StockChange(Long change, String reason) {}
 
     public record AreaDetails(Long deliveryFee, String eta, Boolean active) {}
 }

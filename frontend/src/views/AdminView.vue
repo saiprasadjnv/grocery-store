@@ -1,6 +1,6 @@
 <script setup>
 import { reactive, ref } from 'vue';
-import { completeNewPassword, session, signIn, signOut } from '../services/auth';
+import { completeNewPassword, session, signIn, signOut } from '../services/adminAuth';
 import AdminAreas from '../components/admin/AdminAreas.vue';
 import AdminAudit from '../components/admin/AdminAudit.vue';
 import AdminOrders from '../components/admin/AdminOrders.vue';
@@ -67,7 +67,7 @@ async function submit() {
   </section>
 
   <section v-else>
-    <div class="admin-head">
+    <div class="page-head">
       <h1>Store admin</h1>
       <span class="muted">{{ session.email }} · <button type="button" class="link" @click="signOut">Sign out</button></span>
     </div>
