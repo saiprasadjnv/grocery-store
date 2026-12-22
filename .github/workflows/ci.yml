@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test and synthesize
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            infra/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+
+      - name: Test and build the website
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund && npm test && npm run build
+
+      - name: Test and package the backend
+        working-directory: backend
+        run: mvn -B verify
+
+      - name: Type-check and synthesize the infrastructure
+        working-directory: infra
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+          npx cdk synth --quiet
+          npx cdk synth --quiet -c cdn=true

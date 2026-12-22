@@ -1,0 +1,25 @@
+# Build output
+backend/target/
+frontend/dist/
+infra/cdk.out/
+
+# Dependencies
+node_modules/
+
+# Local deployment details (addresses and IDs of your own AWS resources)
+infra/outputs.json
+infra/cdk.context.json
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Secrets never belong in the repository
+.env
+.env.*
+
+# Python
+__pycache__/
+*.pyc

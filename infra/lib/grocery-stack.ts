@@ -1,0 +1,43 @@
+import { CfnOutput, Stack, StackProps } from 'aws-cdk-lib';
+import { Construct } from 'constructs';
+import { AdminAuth } from './constructs/admin-auth';
+import { Backend } from './constructs/backend';
+import { Cdn } from './constructs/cdn';
+import { Database } from './constructs/database';
+
+export interface GroceryStackProps extends StackProps {
+  /** Put a CloudFront CDN in front of the site. Needs an AWS account that CloudFront has verified. */
+  readonly cdn: boolean;
+}
+
+/**
+ * The whole shop:
+ *
+ *   browser -> [CloudFront, optional] -> API Gateway -> one Java Lambda function -> DynamoDB
+ *                                                  \-> Cognito checks admin sign-in for /api/admin/*
+ *
+ * The function serves both the website and the API, so there is one thing to deploy.
+ */
+export class GroceryStack extends Stack {
+  constructor(scope: Construct, id: string, props: GroceryStackProps) {
+    super(scope, id, props);
+
+    const database = new Database(this, 'Database');
+    const auth = new AdminAuth(this, 'AdminAuth');
+    const backend = new Backend(this, 'Backend', {
+      table: database.table,
+      userPool: auth.userPool,
+      userPoolClient: auth.webClient,
+    });
+    const cdn = props.cdn ? new Cdn(this, 'Cdn', { httpApi: backend.httpApi }) : undefined;
+
+    new CfnOutput(this, 'SiteUrl', {
+      description: 'Open this address to use the shop',
+      value: cdn ? `https://${cdn.distribution.distributionDomainName}` : backend.httpApi.apiEndpoint,
+    });
+    new CfnOutput(this, 'ApiGatewayUrl', { value: backend.httpApi.apiEndpoint });
+    new CfnOutput(this, 'UserPoolId', { description: 'Where admin accounts live', value: auth.userPool.userPoolId });
+    new CfnOutput(this, 'UserPoolClientId', { value: auth.webClient.userPoolClientId });
+    new CfnOutput(this, 'TableName', { value: database.table.tableName });
+  }
+}

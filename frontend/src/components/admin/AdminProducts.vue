@@ -1,0 +1,121 @@
+<script setup>
+import { computed, onMounted, ref } from 'vue';
+import { api } from '../../services/api';
+import { loadCatalog } from '../../stores/catalog';
+import { rupees } from '../../utils/format';
+
+const products = ref([]);
+const loading = ref(true);
+const error = ref('');
+const editing = ref(null);
+const saving = ref(false);
+const saveError = ref('');
+
+const categories = computed(() => [...new Set(products.value.map((p) => p.category))]);
+
+async function load() {
+  loading.value = true;
+  error.value = '';
+  try {
+    products.value = (await api('/admin/products', { admin: true })).items;
+  } catch (e) {
+    error.value = e.message;
+  } finally {
+    loading.value = false;
+  }
+}
+onMounted(load);
+
+function add() {
+  saveError.value = '';
+  editing.value = { id: null, title: '', sku: '', category: '', unit: '', priceRupees: '', stock: 0, emoji: '', imageUrl: '', active: true };
+}
+function edit(p) {
+  saveError.value = '';
+  editing.value = { ...p, priceRupees: p.price / 100 };
+  window.scrollTo(0, 0);
+}
+
+async function save() {
+  const e = editing.value;
+  saving.value = true;
+  saveError.value = '';
+  try {
+    await api(e.id ? `/admin/products/${e.id}` : '/admin/products', {
+      method: e.id ? 'PUT' : 'POST',
+      admin: true,
+      body: {
+        title: e.title,
+        sku: e.sku,
+        category: e.category,
+        unit: e.unit,
+        price: Math.round(Number(e.priceRupees) * 100),
+        stock: Math.round(Number(e.stock)),
+        emoji: e.emoji || '',
+        imageUrl: e.imageUrl || '',
+        active: e.active,
+      },
+    });
+    editing.value = null;
+    await load();
+    loadCatalog(true); // refresh the storefront copy too
+  } catch (err) {
+    saveError.value = err.message;
+    if (err.status === 409) await load();
+  } finally {
+    saving.value = false;
+  }
+}
+</script>
+
+<template>
+  <div>
+    <form v-if="editing" class="form panel grid-form" @submit.prevent="save">
+      <h2>{{ editing.id ? 'Edit product' : 'Add product' }}</h2>
+      <label>Name <input v-model.trim="editing.title" maxlength="80" required /></label>
+      <label>SKU <input v-model.trim="editing.sku" maxlength="32" required /></label>
+      <label>
+        Category
+        <input v-model.trim="editing.category" list="categories" maxlength="40" required />
+        <datalist id="categories"><option v-for="c in categories" :key="c" :value="c" /></datalist>
+      </label>
+      <label>Unit <input v-model.trim="editing.unit" maxlength="20" placeholder="1 kg, 500 ml, 6 pack" required /></label>
+      <label>Price (₹) <input v-model="editing.priceRupees" type="number" min="0.01" step="0.01" required /></label>
+      <label>Stock <input v-model="editing.stock" type="number" min="0" step="1" required /></label>
+      <label>Emoji <input v-model.trim="editing.emoji" maxlength="8" placeholder="Shown if there is no photo" /></label>
+      <label>Photo link <input v-model.trim="editing.imageUrl" type="url" maxlength="300" placeholder="https://… (optional)" /></label>
+      <label class="check"><input v-model="editing.active" type="checkbox" /> Show in the shop</label>
+      <p v-if="saveError" class="notice error">{{ saveError }}</p>
+      <p class="actions">
+        <button class="btn" :disabled="saving">{{ saving ? 'Saving…' : 'Save' }}</button>
+        <button type="button" class="btn ghost" @click="editing = null">Cancel</button>
+      </p>
+    </form>
+
+    <div class="toolbar">
+      <span class="muted">{{ products.length }} products</span>
+      <button v-if="!editing" type="button" class="btn small" @click="add">Add product</button>
+    </div>
+    <p v-if="error" class="notice error">{{ error }}</p>
+    <p v-if="loading" class="muted">Loading…</p>
+
+    <div class="table-wrap">
+      <table v-if="products.length">
+        <thead>
+          <tr><th>Product</th><th>SKU</th><th>Category</th><th class="num">Price</th><th class="num">Stock</th><th>Shop</th><th></th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="p in products" :key="p.id">
+            <td>{{ p.emoji }} {{ p.title }} <span class="muted">{{ p.unit }}</span></td>
+            <td>{{ p.sku }}</td>
+            <td>{{ p.category }}</td>
+            <td class="num">{{ rupees(p.price) }}</td>
+            <td class="num"><span :class="{ low: p.stock <= 5 }">{{ p.stock }}</span></td>
+            <td><span class="badge" :class="p.active ? 'delivered' : 'grey'">{{ p.active ? 'Visible' : 'Hidden' }}</span></td>
+            <td><button type="button" class="link" @click="edit(p)">Edit</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</template>
